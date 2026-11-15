@@ -40,10 +40,10 @@ const firebaseConfig = {
 
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = [
-  "gemini-3.6-flash",
-  "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-flash-lite-latest",
+  "gemini-3.5-flash",
+  "gemini-3.6-flash",
 ];
 
 const app = initializeApp(firebaseConfig);
@@ -92,6 +92,15 @@ const RSS_FEEDS = [
     feedHint: "tottenham",
     url: "https://cartilagefreecaptain.sbnation.com/rss/current.xml",
     limit: 6,
+  },
+  {
+    sourceId: "footballlondon",
+    sourceName: "Football.London",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "tottenham",
+    url: "https://www.football.london/tottenham-hotspur-fc/?service=rss",
+    limit: 8,
   },
   // Israeli Sources
   {
@@ -529,8 +538,12 @@ async function fetchFullArticleDetails(url, sourceId) {
   if (!url) return empty;
 
   try {
-    // ESPN works reliably with simple UA without Accept-Language: he-IL triggering Akamai 202
-    const res = await fetchWithTimeout(url, 8500, sourceId === "espn");
+    // ESPN and Football.London work reliably with simple UA without Chrome TLS/he-IL heuristics triggering 202/403
+    const res = await fetchWithTimeout(
+      url,
+      8500,
+      sourceId === "espn" || sourceId === "footballlondon"
+    );
     if (!res.ok) return empty;
     const html = await res.text();
     const origin = new URL(url).origin;
@@ -562,6 +575,7 @@ async function fetchFullArticleDetails(url, sourceId) {
       bbc: '[data-component="text-block"] p, article p',
       skysports: ".sdc-article-body p, article p",
       cartilage: ".c-entry-content p, article p",
+      footballlondon: ".article-body p, [itemprop='articleBody'] p, article p",
       espn: ".article-body p, .story-body p, article p",
       walla: "[itemprop='articleBody'] p, .article-content p, section p",
       ynet: "[data-testid='article-body'] p, .text_editor_paragraph, article p",
@@ -1437,53 +1451,48 @@ function clusterDeterministically(articles) {
 }
 
 // =========================================================================
-// Tier A: Gemini Flash Cascade for Bilingual Clustering & Hebrew Summaries
+// Fast Gemini Translation & Synthesis for Curated English Stories (~15-25 items)
 // =========================================================================
-async function tryGeminiClusteringAndSynthesis(articles) {
-  if (!GEMINI_API_KEY || articles.length === 0) {
-    console.log("No GEMINI_API_KEY configured — using Tier B Deterministic Clusterer.");
-    return null;
+async function translateEnglishStoriesWithGemini(curatedStories) {
+  if (!GEMINI_API_KEY) {
+    console.log("No GEMINI_API_KEY configured — skipping Hebrew translation pass.");
+    return;
   }
 
-  const compactInput = articles.map((a, idx) => ({
-    i: idx,
-    src: a.sourceName,
-    lang: a.sourceLang,
-    cat: a.category,
-    hint: a.feedHint,
-    title: a.headline,
-    desc: (a.excerpt || "").slice(0, 140),
-  }));
-
-  const prompt = `You are the Chief Sports Editor of SportPulse, a Hebrew sports news app.
-Analyze these ${compactInput.length} scraped articles (Hebrew & English) and:
-1. Group items reporting the EXACT SAME event, match, transfer, dismissal, or unified ongoing topic (including cross-lingual Hebrew + English matches! E.g., Israel National Team coverage merges cleanly; Tottenham Leeds/Crystal Palace match reports merge with BBC/Guardian Spurs reports of the same match/story).
-2. STRICT: Never dump unrelated stories together just because they share a league or country (keep Tottenham Leeds separate from Tottenham Crystal Palace; keep Portugal vs Denmark separate from Spain vs England; keep Doncic separate from Giannis/Jokic/Avdija). Max 7 articles per cluster unless Israel NT.
-3. For EVERY cluster, write an accurate, natural journalistic Hebrew headline ("headlineHe") and a crisp 2-sentence Hebrew summary ("summaryHe") strictly grounded in the source items (no invented scores or facts). Translating English titles/summaries cleanly into Hebrew makes BBC/The Guardian/Sky Sports/Cartilage/ESPN cards readable immediately in Hebrew!
-4. Assign the exact "category" from ["tottenham", "uefa-tournaments", "israeli-football", "euroleague", "nba", "israeli-basketball", "global-stories"] and a precise Hebrew "competitionBadge" (NEVER label foreign football, NBA, or tennis as "ליגת העל"; AFC Wimbledon is English football, NOT tennis!).
-5. Return every input index i (0..${compactInput.length - 1}) exactly once across clusters.
-
-Return ONLY valid JSON:
-{
-  "clusters": [
-    {
-      "articleIndices": [0, 2],
-      "headlineHe": "...",
-      "summaryHe": "...",
-      "category": "tottenham",
-      "competitionBadge": "טוטנהאם · פרמייר ליג"
+  const englishTargets = [];
+  curatedStories.forEach((story, idx) => {
+    if (!/[\u0590-\u05ff]/.test(story.headline)) {
+      englishTargets.push({
+        idx,
+        badge: story.competitionBadge || story.categoryLabel,
+        headline: story.headline,
+        summary: (story.summary || "").slice(0, 180),
+      });
     }
+  });
+
+  if (englishTargets.length === 0) return;
+
+  const prompt = `You are the Chief Sports Editor of SportPulse, a Hebrew sports app.
+Translate the following ${englishTargets.length} English sports story headlines & short summaries into crisp, accurate, engaging journalistic Hebrew.
+Rules:
+- Stay 100% faithful to the facts, scores, player names, and club names in each item. Do not invent details.
+- For "טוטנהאם", use natural Hebrew sports phrasing.
+- Return ONLY valid JSON matching:
+{
+  "translations": [
+    { "idx": 0, "headlineHe": "...", "summaryHe": "..." }
   ]
 }
 
 Items:
-${JSON.stringify(compactInput)}`;
+${JSON.stringify(englishTargets)}`;
 
   for (const modelName of GEMINI_MODEL_CASCADE) {
     try {
-      console.log(`Calling ${modelName} for bilingual clustering & Hebrew synthesis (${compactInput.length} items)...`);
+      console.log(`Calling ${modelName} to translate ${englishTargets.length} curated English stories into Hebrew...`);
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 50000);
+      const timer = setTimeout(() => ctrl.abort(), 35000);
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`,
         {
@@ -1494,7 +1503,7 @@ ${JSON.stringify(compactInput)}`;
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
               responseMimeType: "application/json",
-              temperature: 0.15,
+              temperature: 0.2,
             },
           }),
         }
@@ -1509,26 +1518,32 @@ ${JSON.stringify(compactInput)}`;
 
       const payload = await res.json();
       const rawJsonText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!rawJsonText) {
-        console.warn(`${modelName} returned empty content.`);
-        continue;
-      }
+      if (!rawJsonText) continue;
 
       const parsed = JSON.parse(rawJsonText);
-      if (!Array.isArray(parsed?.clusters)) {
-        console.warn(`${modelName} JSON missing clusters array.`);
-        continue;
-      }
+      const items = parsed?.translations;
+      if (!Array.isArray(items)) continue;
 
-      console.log(`✨ ${modelName} succeeded: returned ${parsed.clusters.length} bilingual clusters.`);
-      return parsed.clusters;
+      let applied = 0;
+      for (const tr of items) {
+        const target = curatedStories[tr.idx];
+        if (!target) continue;
+        if (tr.headlineHe && /[\u0590-\u05ff]/.test(tr.headlineHe)) {
+          target.headline = tr.headlineHe.trim();
+        }
+        if (tr.summaryHe && /[\u0590-\u05ff]/.test(tr.summaryHe)) {
+          target.summary = tr.summaryHe.trim();
+        }
+        applied++;
+      }
+      console.log(`✨ ${modelName} translated ${applied}/${englishTargets.length} English stories into Hebrew.`);
+      return;
     } catch (err) {
       console.warn(`${modelName} error:`, err.message);
     }
   }
 
-  console.warn("All Gemini models temporarily unavailable — using Tier B Deterministic Clusterer.");
-  return null;
+  console.warn("Gemini translation unavailable — keeping original English headlines/summaries.");
 }
 
 function buildStoryObject(clusterArticles, overrides = {}) {
@@ -1765,59 +1780,11 @@ async function run() {
     );
   }
 
-  // 4. Two-Tier Bilingual Clustering & Hebrew Synthesis
-  let finalStories = [];
-  const geminiClusters = await tryGeminiClusteringAndSynthesis(validArticles);
-
-  if (geminiClusters && geminiClusters.length > 0) {
-    const usedIndices = new Set();
-
-    for (const gCl of geminiClusters) {
-      if (!Array.isArray(gCl.articleIndices)) continue;
-      const clusterArts = [];
-      for (const idx of gCl.articleIndices) {
-        if (
-          Number.isInteger(idx) &&
-          idx >= 0 &&
-          idx < validArticles.length &&
-          !usedIndices.has(idx)
-        ) {
-          clusterArts.push(validArticles[idx]);
-          usedIndices.add(idx);
-        }
-      }
-      if (clusterArts.length === 0) continue;
-
-      const baseCat = clusterArts[0].category;
-      const compatible = clusterArts.every((a) => areCategoriesCompatible(baseCat, a.category));
-      if (!compatible) {
-        for (const a of clusterArts) finalStories.push(buildStoryObject([a]));
-        continue;
-      }
-
-      finalStories.push(
-        buildStoryObject(clusterArts, {
-          headlineHe: gCl.headlineHe,
-          summaryHe: gCl.summaryHe,
-          category: gCl.category,
-          competitionBadge: gCl.competitionBadge,
-        })
-      );
-    }
-
-    const leftover = validArticles.filter((_, idx) => !usedIndices.has(idx));
-    if (leftover.length > 0) {
-      console.log(`Processing ${leftover.length} uncovered articles via Tier B...`);
-      for (const cl of clusterDeterministically(leftover)) {
-        finalStories.push(buildStoryObject(cl));
-      }
-    }
-  } else {
-    console.log("Running Tier B Deterministic Bilingual Concept & Topic Graph Clusterer...");
-    for (const cl of clusterDeterministically(validArticles)) {
-      finalStories.push(buildStoryObject(cl));
-    }
-  }
+  // 4. Deterministic Bilingual Concept & Topic Graph Clustering + Fast Gemini Translation
+  console.log("Running Deterministic Bilingual Concept & Topic Graph Clusterer...");
+  const finalStories = clusterDeterministically(validArticles).map((cl) =>
+    buildStoryObject(cl)
+  );
 
   // Sort high-signal stories first
   finalStories.sort((a, b) => {
@@ -1847,6 +1814,8 @@ async function run() {
     if (curatedStories.length >= 45) break;
   }
 
+  await translateEnglishStoriesWithGemini(curatedStories);
+
   console.log(
     `\nCurated ${curatedStories.length} final stories (multi-source: ${
       curatedStories.filter((s) => s.articles.length > 1).length
@@ -1872,11 +1841,11 @@ async function run() {
     const age = now - createdMs;
 
     const isLegacyOrStaleVersion =
-      docSnap.id.startsWith("story-") || data.schemaVersion !== 3;
+      docSnap.id.startsWith("story-") || data.schemaVersion !== 4;
     const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
     const expiredStory = data.storyType === "story" && age > SEVEN_DAYS_MS;
 
-    // Clean out pre-v2.2 docs, expired breaking news (>12h), and expired stories (>7d)
+    // Clean out pre-v2.3 docs, expired breaking news (>12h), and expired stories (>7d)
     if (isLegacyOrStaleVersion || expiredBreaking || expiredStory) {
       await deleteDoc(docSnap.ref);
       purgedCount++;
@@ -1891,7 +1860,7 @@ async function run() {
     const storyRef = doc(db, "stories", story.id);
     await setDoc(storyRef, {
       ...firestorePayload,
-      schemaVersion: 3,
+      schemaVersion: 4,
       createdAt: Timestamp.fromMillis(now - i * 60000),
     });
     console.log(
