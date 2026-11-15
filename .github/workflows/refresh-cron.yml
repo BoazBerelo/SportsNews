@@ -24,4 +24,6 @@ jobs:
         run: npm ci
 
       - name: Fetch Feeds & Sync Clustered Stories to Firestore
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: node src/scripts/fetchAndCluster.mjs

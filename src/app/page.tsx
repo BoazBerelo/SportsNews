@@ -9,7 +9,7 @@ import { BottomNav } from "@/components/BottomNav";
 import { MOCK_STORIES } from "@/data/mockStories";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
 import { subscribeToStories, getStoriesFromFirestore } from "@/lib/firestoreService";
-import { Filter, Bookmark, Sparkles } from "lucide-react";
+import { Filter, Bookmark } from "lucide-react";
 
 export default function Home() {
   const [stories, setStories] = useState<Story[]>(MOCK_STORIES);
@@ -20,6 +20,35 @@ export default function Home() {
   const [activeModalStory, setActiveModalStory] = useState<Story | null>(null);
   const [activeModalArticle, setActiveModalArticle] = useState<SourceArticle | null>(null);
   const [savedStoryIds, setSavedStoryIds] = useState<string[]>([]);
+
+  // Load saved story IDs from localStorage on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("sportpulse_saved_stories");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setSavedStoryIds(parsed);
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }, []);
+
+  const handleToggleSave = (storyId: string) => {
+    setSavedStoryIds((prev) => {
+      const next = prev.includes(storyId)
+        ? prev.filter((id) => id !== storyId)
+        : [...prev, storyId];
+      try {
+        localStorage.setItem("sportpulse_saved_stories", JSON.stringify(next));
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
+  };
 
   // Subscribe to real-time Firestore updates
   useEffect(() => {
@@ -131,6 +160,8 @@ export default function Home() {
               key={story.id}
               story={story}
               onOpenDetails={handleOpenDetails}
+              isSaved={savedStoryIds.includes(story.id)}
+              onToggleSave={handleToggleSave}
             />
           ))
         ) : (
@@ -148,7 +179,7 @@ export default function Home() {
                 <Filter className="w-12 h-12 mx-auto text-gray-600 mb-3" />
                 <p className="text-base font-semibold text-gray-200">לא נמצאו כתבות במדור זה</p>
                 <p className="text-xs text-gray-500 mt-1">
-                  נסה לבחור קטגוריה אחרת או לחזור ל"כל הפיד"
+                  נסה לבחור קטגוריה אחרת או לחזור ל&quot;כל הפיד&quot;
                 </p>
               </>
             )}
@@ -161,6 +192,8 @@ export default function Home() {
         story={activeModalStory}
         initialArticle={activeModalArticle}
         onClose={handleCloseDetails}
+        isSaved={activeModalStory ? savedStoryIds.includes(activeModalStory.id) : false}
+        onToggleSave={handleToggleSave}
       />
 
       {/* Permanent Fixed Bottom Navigation */}

@@ -1,5 +1,6 @@
 export type SportCategory =
   | "all"
+  | "tottenham"
   | "israeli-football"
   | "european-football"
   | "uefa-tournaments"
@@ -11,7 +12,20 @@ export type SportCategory =
 export type StoryType = "story" | "breaking";
 
 export interface SourceArticle {
-  sourceId: "sport5" | "one" | "walla" | "ynet" | "theathletic" | "espn" | "bbc" | "marca" | "guardian";
+  id?: string;
+  sourceId:
+    | "sport5"
+    | "one"
+    | "walla"
+    | "ynet"
+    | "theathletic"
+    | "espn"
+    | "bbc"
+    | "marca"
+    | "guardian"
+    | "footballlondon"
+    | "skysports"
+    | "cartilage";
   sourceName: string;
   sourceLang: "he" | "en" | "es";
   headline: string;
@@ -21,6 +35,7 @@ export interface SourceArticle {
   originalUrl?: string;
   takeaway?: string;
   contentParagraphs?: string[];
+  wordCount?: number;
 }
 
 export interface Story {
@@ -35,6 +50,7 @@ export interface Story {
   storyType: StoryType;
   updatedAt: string;
   readingTimeMinutes?: number;
+  wordCount?: number;
   isHero?: boolean;
   articles: SourceArticle[];
 }

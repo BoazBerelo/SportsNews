@@ -1,9 +1,33 @@
+import fs from "fs";
+import path from "path";
+import crypto from "crypto";
 import { XMLParser } from "fast-xml-parser";
 import { JSDOM } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import * as cheerio from "cheerio";
 import { initializeApp } from "firebase/app";
-import { getFirestore, collection, getDocs, doc, setDoc, deleteDoc, Timestamp } from "firebase/firestore";
+import {
+  getFirestore,
+  collection,
+  getDocs,
+  doc,
+  setDoc,
+  deleteDoc,
+  Timestamp,
+} from "firebase/firestore";
+
+function loadLocalEnvKey(name) {
+  if (process.env[name]) return process.env[name];
+  try {
+    const envPath = path.resolve(process.cwd(), ".env.local");
+    if (!fs.existsSync(envPath)) return "";
+    const content = fs.readFileSync(envPath, "utf8");
+    const match = content.match(new RegExp(`^${name}=(.+)$`, "m"));
+    return match ? match[1].trim().replace(/^["']|["']$/g, "") : "";
+  } catch {
+    return "";
+  }
+}
 
 const firebaseConfig = {
   apiKey: "AIzaSyAf4Tc3sytJsCaolXQtTfvOY8LOcp_JjxY",
@@ -14,86 +38,380 @@ const firebaseConfig = {
   appId: "1:135781768506:web:a2fc5044dcbbffbc590403",
 };
 
+const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
+const GEMINI_MODEL_CASCADE = [
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+];
+
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
-const parser = new XMLParser({ ignoreAttributes: false });
+const parser = new XMLParser({ ignoreAttributes: false, textNodeName: "#text" });
 
-const FEEDS = [
+const RSS_USER_AGENT = "Mozilla/5.0";
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+// Dedicated Tottenham feeds come FIRST so overlapping Guardian/BBC/Sky articles keep feedHint: "tottenham"
+const RSS_FEEDS = [
+  // Dedicated Tottenham Hotspur International Sources
+  {
+    sourceId: "bbc",
+    sourceName: "BBC Sport",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "tottenham",
+    url: "https://feeds.bbci.co.uk/sport/football/teams/tottenham-hotspur/rss.xml",
+    limit: 8,
+  },
+  {
+    sourceId: "guardian",
+    sourceName: "The Guardian",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "tottenham",
+    url: "https://www.theguardian.com/football/tottenham-hotspur/rss",
+    limit: 8,
+  },
+  {
+    sourceId: "skysports",
+    sourceName: "Sky Sports",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "tottenham",
+    url: "https://www.skysports.com/rss/11675",
+    limit: 8,
+  },
+  {
+    sourceId: "cartilage",
+    sourceName: "Cartilage Free Captain",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "tottenham",
+    url: "https://cartilagefreecaptain.sbnation.com/rss/current.xml",
+    limit: 6,
+  },
+  // Israeli Sources
   {
     sourceId: "walla",
     sourceName: "וואלה! ספורט",
     sourceLang: "he",
     isInternational: false,
+    feedHint: "general",
     url: "https://rss.walla.co.il/feed/156",
+    limit: 15,
   },
   {
     sourceId: "ynet",
     sourceName: "Ynet ספורט",
     sourceLang: "he",
     isInternational: false,
+    feedHint: "general",
     url: "https://www.ynet.co.il/Integration/StoryRss3.xml",
+    limit: 15,
+  },
+  // European / World Football & NBA
+  {
+    sourceId: "guardian",
+    sourceName: "The Guardian",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "football",
+    url: "https://www.theguardian.com/football/rss",
+    limit: 12,
   },
   {
     sourceId: "bbc",
     sourceName: "BBC Sport",
     sourceLang: "en",
     isInternational: true,
+    feedHint: "football",
     url: "https://feeds.bbci.co.uk/sport/football/rss.xml",
+    limit: 10,
+  },
+  {
+    sourceId: "skysports",
+    sourceName: "Sky Sports",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "football",
+    url: "https://www.skysports.com/rss/12040",
+    limit: 8,
+  },
+  {
+    sourceId: "espn",
+    sourceName: "ESPN FC",
+    sourceLang: "en",
+    isInternational: true,
+    feedHint: "football",
+    url: "https://www.espn.com/espn/rss/soccer/news",
+    limit: 10,
   },
   {
     sourceId: "espn",
     sourceName: "ESPN NBA",
     sourceLang: "en",
     isInternational: true,
+    feedHint: "nba",
     url: "https://www.espn.com/espn/rss/nba/news",
+    limit: 8,
   },
 ];
 
-// Scrape Sport5 top articles directly
-async function fetchSport5Articles() {
+const CATEGORY_LABELS = {
+  tottenham: "טוטנהאם",
+  "uefa-tournaments": "כדורגל אירופי ועולמי",
+  "israeli-football": "ליגת העל ונבחרת",
+  euroleague: "יורוליג",
+  nba: "NBA",
+  "israeli-basketball": "כדורסל ישראלי",
+  "global-stories": "ספורט עולמי",
+};
+
+const PROMO_OR_NOISE_PATTERNS = [
+  "סובב כנרת",
+  "תוכן מקודם",
+  "תוכן שיווקי",
+  "תוכן גולשים",
+  "בשיתוף",
+  "קופון",
+  "חנות הספורט",
+  "ספורטאי השבוע",
+  "לרכישת כרטיסים",
+  "הרשמה למרתון",
+  "נסגרה ההרשמה",
+  "who am i?",
+  "today's other quizzes",
+  "football daily quiz",
+  "former bbc radio presenter",
+];
+
+function isPromotionalOrNoise(text = "") {
+  const lower = text.toLowerCase();
+  return PROMO_OR_NOISE_PATTERNS.some((term) => lower.includes(term));
+}
+
+function canonicalizeUrl(rawUrl) {
+  if (!rawUrl) return "";
   try {
-    console.log("Scraping Sport5 homepage...");
-    const res = await fetch("https://www.sport5.co.il", {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      },
+    const u = new URL(rawUrl.trim());
+    for (const p of [
+      "utm_source",
+      "utm_medium",
+      "utm_campaign",
+      "utm_term",
+      "utm_content",
+      "at_medium",
+      "at_campaign",
+      "CMP",
+    ]) {
+      u.searchParams.delete(p);
+    }
+    u.hash = "";
+    return u.toString().replace(/\/$/, "");
+  } catch {
+    return String(rawUrl).trim();
+  }
+}
+
+function makeHash(input) {
+  return crypto.createHash("sha1").update(String(input)).digest("hex").slice(0, 12);
+}
+
+function formatIsraelTime(ms) {
+  try {
+    return new Date(ms).toLocaleTimeString("he-IL", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "Asia/Jerusalem",
     });
+  } catch {
+    return "עכשיו";
+  }
+}
+
+function computeRelativeHebrewTime(ms) {
+  const diffMin = Math.max(1, Math.round((Date.now() - ms) / 60000));
+  if (diffMin < 5) return "עודכן עכשיו";
+  if (diffMin < 60) return `לפני ${diffMin} דק׳`;
+  const diffHours = Math.round(diffMin / 60);
+  if (diffHours < 24) return `לפני ${diffHours} שע׳`;
+  const diffDays = Math.round(diffHours / 24);
+  return `לפני ${diffDays} ימים`;
+}
+
+function countWords(text = "") {
+  return String(text)
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean).length;
+}
+
+function decodeXmlText(val) {
+  if (!val) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "object" && val["#text"]) return String(val["#text"]);
+  return String(val);
+}
+
+function extractAtomLink(linkField) {
+  if (!linkField) return "";
+  if (typeof linkField === "string") return linkField;
+  if (Array.isArray(linkField)) {
+    const alt = linkField.find((l) => l?.["@_rel"] === "alternate") || linkField[0];
+    return alt?.["@_href"] || decodeXmlText(alt);
+  }
+  return linkField["@_href"] || decodeXmlText(linkField);
+}
+
+function cleanText(raw = "") {
+  return String(raw)
+    .replace(/<[^>]*>?/gm, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&quot;|&#34;/g, '"')
+    .replace(/&apos;|&#39;|&#8217;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanImageUrl(url, baseOrigin) {
+  if (!url || typeof url !== "string") return "";
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith("data:") || trimmed.includes("pixel")) return "";
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  if (trimmed.startsWith("http")) return trimmed;
+  if (trimmed.startsWith("/") && baseOrigin) return `${baseOrigin}${trimmed}`;
+  return "";
+}
+
+async function fetchWithTimeout(url, timeoutMs = 8500, isRss = false) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const headers = isRss
+      ? { "User-Agent": RSS_USER_AGENT }
+      : {
+          "User-Agent": BROWSER_USER_AGENT,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+        };
+    return await fetch(url, { signal: ctrl.signal, headers });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchOneArticles(seenUrls, limit = 12) {
+  try {
+    console.log("Scanning: ONE (one.co.il)...");
+    const res = await fetchWithTimeout("https://www.one.co.il", 12000, false);
+    if (!res.ok) {
+      console.warn(`ONE HTTP ${res.status}`);
+      return [];
+    }
+    const html = await res.text();
+    const $ = cheerio.load(html);
+    const articles = [];
+
+    $("a").each((_, el) => {
+      if (articles.length >= limit) return;
+      const href = $(el).attr("href") || "";
+      if (!href.toLowerCase().includes("/article/")) return;
+      if (href.toLowerCase().includes("/video/") || href.toLowerCase().includes("/live/")) return;
+
+      const fullUrl = canonicalizeUrl(
+        href.startsWith("http")
+          ? href
+          : `https://www.one.co.il${href.startsWith("/") ? "" : "/"}${href}`
+      );
+      if (!fullUrl || seenUrls.has(fullUrl)) return;
+
+      const rawText = $(el).text().replace(/\s+/g, " ").trim();
+      const headline = rawText.split("|")[0].trim().slice(0, 140);
+      if (headline.length < 18 || isPromotionalOrNoise(headline)) return;
+
+      seenUrls.add(fullUrl);
+      const img =
+        $(el).find("img").attr("src") ||
+        $(el).find("img").attr("data-src") ||
+        $(el).closest("article, div").find("img").first().attr("src") ||
+        "";
+
+      articles.push({
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        isInternational: false,
+        feedHint: "general",
+        headline,
+        excerpt: "",
+        originalUrl: fullUrl,
+        imageUrl: cleanImageUrl(img, "https://www.one.co.il"),
+        publishedAt: formatIsraelTime(Date.now()),
+        pubDateTimestamp: Date.now(),
+      });
+    });
+
+    console.log(`  ✓ ${articles.length} items from ONE`);
+    return articles;
+  } catch (err) {
+    console.warn("ONE fetch error:", err.message);
+    return [];
+  }
+}
+
+async function fetchSport5Articles(seenUrls, limit = 10) {
+  try {
+    console.log("Scanning: Sport5 (sport5.co.il)...");
+    const res = await fetchWithTimeout("https://www.sport5.co.il", 9000, false);
     if (!res.ok) return [];
     const html = await res.text();
     const $ = cheerio.load(html);
-
     const articles = [];
-    const seenHrefs = new Set();
 
-    $("a").each((i, el) => {
+    $("a").each((_, el) => {
+      if (articles.length >= limit) return;
       const href = $(el).attr("href") || "";
+      if (!href.includes("articles.aspx?FolderID=")) return;
+      if (href.includes("FolderID=8070") || href.includes("FolderID=7423")) return;
+
+      const fullUrl = canonicalizeUrl(
+        href.startsWith("http")
+          ? href
+          : `https://www.sport5.co.il${href.startsWith("/") ? "" : "/"}${href}`
+      );
+      if (!fullUrl || seenUrls.has(fullUrl)) return;
+
       const rawText = $(el).text().replace(/\s+/g, " ").trim();
-      if (
-        href.includes("/articles.aspx?FolderID=") &&
-        rawText.length > 20 &&
-        !seenHrefs.has(href) &&
-        articles.length < 6
-      ) {
-        seenHrefs.add(href);
-        const fullUrl = href.startsWith("http") ? href : `https://www.sport5.co.il${href}`;
-        // Look for image inside
-        const img = $(el).find("img").attr("src") || $(el).closest("div").find("img").attr("src") || "";
-        articles.push({
-          sourceId: "sport5",
-          sourceName: "ספורט 5",
-          sourceLang: "he",
-          isInternational: false,
-          headline: rawText.split("\n")[0].trim().slice(0, 110),
-          excerpt: rawText.slice(0, 200),
-          originalUrl: fullUrl,
-          imageUrl: img.startsWith("http") ? img : img ? `https://www.sport5.co.il${img}` : "",
-          publishedAt: "עכשיו",
-          pubDateTimestamp: Date.now(),
-        });
-      }
+      if (rawText.length < 20 || isPromotionalOrNoise(rawText)) return;
+
+      seenUrls.add(fullUrl);
+      const img =
+        $(el).find("img").attr("src") ||
+        $(el).find("img").attr("data-src") ||
+        $(el).closest("div").find("img").first().attr("src") ||
+        "";
+
+      articles.push({
+        sourceId: "sport5",
+        sourceName: "ספורט 5",
+        sourceLang: "he",
+        isInternational: false,
+        feedHint: "general",
+        headline: rawText.slice(0, 140),
+        excerpt: "",
+        originalUrl: fullUrl,
+        imageUrl: cleanImageUrl(img, "https://www.sport5.co.il"),
+        publishedAt: formatIsraelTime(Date.now()),
+        pubDateTimestamp: Date.now(),
+      });
     });
 
-    console.log(`• Retrieved ${articles.length} items from Sport5`);
+    console.log(`  ✓ ${articles.length} items from Sport5`);
     return articles;
   } catch (err) {
     console.warn("Sport5 fetch error:", err.message);
@@ -101,394 +419,1494 @@ async function fetchSport5Articles() {
   }
 }
 
-// Content Classifier: Classifies category and badge faithfully without false Israeli defaults
-function classifyContent(headline, text, isInternational, sourceId) {
-  const combined = (headline + " " + text).toLowerCase();
+const NOISE_PARAGRAPH_PATTERNS = [
+  /cookie/i,
+  /privacy policy/i,
+  /sign up/i,
+  /subscribe/i,
+  /newsletter/i,
+  /follow us/i,
+  /all rights reserved/i,
+  /getty images/i,
+  /read more/i,
+  /להורדת האפליקציה/,
+  /כל הזכויות שמורות/,
+  /צפו בתקציר/,
+  /האזינו לפודקאסט/,
+  /עקבו אחרינו/,
+  /לכתבה המלאה/,
+  /לחצו כאן/,
+  /הצטרפו לערוץ/,
+];
 
-  // 1. Tennis & Olympic / Individual World Sports
-  if (
-    combined.includes("טניס") ||
-    combined.includes("מדורגת") ||
-    combined.includes("משחקון") ||
-    combined.includes("גראנד סלאם") ||
-    combined.includes("wta") ||
-    combined.includes("atp") ||
-    combined.includes("מרתון") ||
-    combined.includes("ריצת")
-  ) {
-    let badge = "ספורט עולמי";
-    if (combined.includes("טניס") || combined.includes("מדורגת")) badge = "טניס עולמי";
-    else if (combined.includes("מרתון") || combined.includes("ריצת")) badge = "אתלטיקה";
+function isValidParagraph(text) {
+  if (!text || text.length < 30) return false;
+  return !NOISE_PARAGRAPH_PATTERNS.some((rx) => rx.test(text));
+}
+
+function dedupeParagraphs(list) {
+  const seen = new Set();
+  const out = [];
+  for (const p of list) {
+    const cleaned = p.replace(/\s+/g, " ").trim();
+    if (!isValidParagraph(cleaned)) continue;
+    const key = cleaned.slice(0, 70);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function splitArticleBodyString(bodyStr) {
+  if (!bodyStr || typeof bodyStr !== "string") return [];
+  const byLine = bodyStr
+    .split(/\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 30);
+  if (byLine.length >= 3) return dedupeParagraphs(byLine);
+
+  const sentences = bodyStr.match(/[^.!?]+[.!?]+/g) || [bodyStr];
+  const chunks = [];
+  for (let i = 0; i < sentences.length; i += 2) {
+    chunks.push(sentences.slice(i, i + 2).join(" ").trim());
+  }
+  return dedupeParagraphs(chunks);
+}
+
+function parseJsonLdMetadata($) {
+  const result = { paragraphs: [], imageUrl: "", author: "", description: "" };
+  $('script[type="application/ld+json"]').each((_, el) => {
+    try {
+      const raw = $(el).html();
+      if (!raw) return;
+      const json = JSON.parse(raw);
+      const nodes = Array.isArray(json)
+        ? json
+        : Array.isArray(json?.["@graph"])
+        ? json["@graph"]
+        : [json];
+
+      for (const node of nodes) {
+        if (!node || typeof node !== "object") continue;
+        if (typeof node.articleBody === "string" && node.articleBody.length > 150) {
+          const paras = splitArticleBodyString(node.articleBody);
+          if (paras.length > result.paragraphs.length) result.paragraphs = paras;
+        }
+        if (!result.description && typeof node.description === "string") {
+          result.description = cleanText(node.description);
+        }
+        if (!result.imageUrl && node.image) {
+          if (typeof node.image === "string") result.imageUrl = node.image;
+          else if (Array.isArray(node.image) && node.image[0]) {
+            result.imageUrl =
+              typeof node.image[0] === "string" ? node.image[0] : node.image[0].url || "";
+          } else if (node.image.url) {
+            result.imageUrl = node.image.url;
+          }
+        }
+        if (!result.author && node.author) {
+          if (typeof node.author === "string") result.author = node.author;
+          else if (Array.isArray(node.author) && node.author[0]?.name) {
+            result.author = node.author
+              .map((a) => a.name)
+              .filter(Boolean)
+              .join(", ");
+          } else if (node.author.name) {
+            result.author = node.author.name;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+  });
+  return result;
+}
+
+async function fetchFullArticleDetails(url, sourceId) {
+  const empty = { paragraphs: [], wordCount: 0, imageUrl: "", author: "", description: "" };
+  if (!url) return empty;
+
+  try {
+    // ESPN works reliably with simple UA without Accept-Language: he-IL triggering Akamai 202
+    const res = await fetchWithTimeout(url, 8500, sourceId === "espn");
+    if (!res.ok) return empty;
+    const html = await res.text();
+    const origin = new URL(url).origin;
+
+    const $raw = cheerio.load(html);
+    const jsonLd = parseJsonLdMetadata($raw);
+    const metaImage =
+      $raw('meta[property="og:image"]').attr("content") ||
+      $raw('meta[name="twitter:image"]').attr("content") ||
+      jsonLd.imageUrl ||
+      "";
+    const metaDesc =
+      $raw('meta[property="og:description"]').attr("content") ||
+      $raw('meta[name="description"]').attr("content") ||
+      jsonLd.description ||
+      "";
+    const metaAuthor =
+      jsonLd.author || $raw('meta[name="author"]').attr("content") || "";
+
+    const $sel = cheerio.load(html);
+    $sel(
+      "script, style, noscript, nav, header, footer, aside, .ad, .ads, .advertisement, .comments, .related-articles, .outbrain"
+    ).remove();
+
+    const selectorMap = {
+      one: ".article-body-container p, .article-body p, #article-body p",
+      sport5: ".article-body p, .articleContent p, .text-content p, [itemprop='articleBody'] p",
+      guardian: '[data-gu-name="body"] p, #maincontent p, .dcr-1kas69x p',
+      bbc: '[data-component="text-block"] p, article p',
+      skysports: ".sdc-article-body p, article p",
+      cartilage: ".c-entry-content p, article p",
+      espn: ".article-body p, .story-body p, article p",
+      walla: "[itemprop='articleBody'] p, .article-content p, section p",
+      ynet: "[data-testid='article-body'] p, .text_editor_paragraph, article p",
+    };
+
+    const customSelector =
+      selectorMap[sourceId] ||
+      "article p, [itemprop='articleBody'] p, .article-body p, .article-content p";
+    const selectorParagraphs = dedupeParagraphs(
+      $sel(customSelector)
+        .map((_, el) => $sel(el).text())
+        .get()
+    );
+
+    let readabilityParagraphs = [];
+    let readabilityByline = "";
+    try {
+      const dom = new JSDOM(html, { url });
+      const reader = new Readability(dom.window.document);
+      const parsed = reader.parse();
+      if (parsed?.content) {
+        const $r = cheerio.load(parsed.content);
+        readabilityParagraphs = dedupeParagraphs(
+          $r("p, li, h2, h3")
+            .map((_, el) => $r(el).text())
+            .get()
+        );
+      }
+      readabilityByline = parsed?.byline || "";
+    } catch {
+      // Ignore DOM parsing errors on atypical layouts
+    }
+
+    const candidates = [jsonLd.paragraphs, selectorParagraphs, readabilityParagraphs];
+    candidates.sort((a, b) => countWords(b.join(" ")) - countWords(a.join(" ")));
+    const bestParagraphs = candidates[0].slice(0, 30);
+    const wordCount = countWords(bestParagraphs.join(" "));
 
     return {
-      category: "global-stories",
-      categoryLabel: "טניס וספורט עולמי",
-      badge,
+      paragraphs: bestParagraphs,
+      wordCount,
+      imageUrl: cleanImageUrl(metaImage, origin),
+      author: cleanText(metaAuthor || readabilityByline).slice(0, 60),
+      description: cleanText(metaDesc).slice(0, 260),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function determineStoryType(headline, paragraphs, wordCount, sourceLang) {
+  const h = (headline || "").toLowerCase();
+  const isExplicitEditorial =
+    h.includes("טור דעה") ||
+    h.includes("טור:") ||
+    h.includes("פרשנות") ||
+    h.includes("ניתוח") ||
+    h.includes("ריאיון") ||
+    h.includes("ראיון מיוחד") ||
+    h.includes("ראיון בלעדי") ||
+    h.includes("פרופיל") ||
+    h.includes("מאחורי הקלעים") ||
+    h.includes("הסיפור") ||
+    h.includes("long read") ||
+    h.includes("in-depth") ||
+    h.includes("analysis") ||
+    h.includes("feature") ||
+    h.includes("opinion") ||
+    h.includes("column") ||
+    h.includes("the big interview");
+
+  if (sourceLang === "he") {
+    if (wordCount >= 520 && paragraphs.length >= 6) return "story";
+    if (isExplicitEditorial && wordCount >= 350) return "story";
+    return "breaking";
+  }
+
+  if (wordCount >= 650 && paragraphs.length >= 6) return "story";
+  if (isExplicitEditorial && wordCount >= 380) return "story";
+  return "breaking";
+}
+
+function hasAny(text, terms) {
+  return terms.some((t) => text.includes(t));
+}
+
+const NBA_TERMS = [
+  "nba",
+  "דני אבדיה",
+  "אבדיה",
+  "avdija",
+  "דני וולף",
+  "בן שרף",
+  "פורטלנד",
+  "blazers",
+  "לייקרס",
+  "lakers",
+  "סלטיקס",
+  "celtics",
+  "ווריורס",
+  "גולדן סטייט",
+  "warriors",
+  "נאגטס",
+  "nuggets",
+  "באקס",
+  "bucks",
+  "מאבריקס",
+  "mavericks",
+  "ת'אנדר",
+  "אוקלהומה סיטי",
+  "thunder",
+  "ניקס",
+  "knicks",
+  "ברוקלין",
+  "נטס",
+  "nets",
+  "ממפיס",
+  "גריזליס",
+  "grizzlies",
+  "דטרויט",
+  "פיסטונס",
+  "pistons",
+  "סן אנטוניו",
+  "san antonio",
+  "אטלנטה הוקס",
+  "שארלוט הורנטס",
+  "שיקגו בולס",
+  "קליבלנד קאבלירס",
+  "יוסטון רוקטס",
+  "אינדיאנה פייסרס",
+  "קליפרס",
+  "מיאמי היט",
+  "מינסוטה טימברוולבס",
+  "ניו אורלינס פליקנס",
+  "אורלנדו מג'יק",
+  "פילדלפיה סיקסרס",
+  "פיניקס סאנס",
+  "סקרמנטו קינגס",
+  "טורונטו ראפטורס",
+  "יוטה ג'אז",
+  "וושינגטון וויזארדס",
+  "לברון ג'יימס",
+  "lebron",
+  "סטף קרי",
+  "סטפן קרי",
+  "stephen curry",
+  "לוקה דונצ'יץ'",
+  "דונצ'יץ'",
+  "דונציץ",
+  "doncic",
+  "יוקיץ'",
+  "jokic",
+  "יאניס",
+  "giannis",
+  "וומבניאמה",
+  "wembanyama",
+  "שיי גילג'ס",
+  "gilgeous",
+];
+
+const TOTTENHAM_TERMS = [
+  "טוטנהאם",
+  "tottenham",
+  "hotspur",
+  "פוסטקוגלו",
+  "postecoglou",
+  "סולאנקה",
+  "solanke",
+  "קולוסבסקי",
+  "kulusevski",
+  "מדיסון",
+  "maddison",
+  "יונג מין סון",
+  "heung-min son",
+  "כריסטיאן רומרו",
+  "cristian romero",
+  "ואן דה ון",
+  "van de ven",
+  "ויקאריו",
+  "vicario",
+  "דניאל לוי",
+  "daniel levy",
+  "איגור טודור",
+  "igor tudor",
+  "פדרו פורו",
+  "pedro porro",
+];
+
+function classifyCategoryAndBadge(article) {
+  const headAndExcerpt = `${article.headline} ${article.excerpt}`.toLowerCase();
+  const bodySample = (article.contentParagraphs || []).slice(0, 2).join(" ").toLowerCase();
+  const text = `${headAndExcerpt} ${bodySample}`;
+
+  const isNbaContext = article.feedHint === "nba" || hasAny(text, NBA_TERMS);
+
+  // 1. Tottenham Hotspur (strictly headline/excerpt for non-Spurs feeds so Chelsea/Barca rumors stay accurate)
+  const spursInHeadOrExcerpt =
+    !isNbaContext &&
+    (hasAny(headAndExcerpt, TOTTENHAM_TERMS) ||
+      (headAndExcerpt.includes("spurs") &&
+        !headAndExcerpt.includes("san antonio") &&
+        !headAndExcerpt.includes("basketball")) ||
+      (headAndExcerpt.includes("פוצ'טינו") &&
+        hasAny(headAndExcerpt, ["טוטנהאם", "tottenham", "לונדון"])));
+
+  const spursConfirmedInFeed =
+    article.feedHint === "tottenham" &&
+    !isNbaContext &&
+    (hasAny(text, TOTTENHAM_TERMS) || text.includes("spurs"));
+
+  if (spursInHeadOrExcerpt || spursConfirmedInFeed) {
+    return {
+      category: "tottenham",
+      categoryLabel: CATEGORY_LABELS.tottenham,
+      competitionBadge: "טוטנהאם · פרמייר ליג",
     };
   }
 
-  // 2. Israeli Basketball
+  // 2. Israel National Football Team
   if (
-    combined.includes("חולון") ||
-    combined.includes("קרוניץ'") ||
-    combined.includes("קרוניץ") ||
-    combined.includes("ווינר סל") ||
-    combined.includes("הפועל י-ם") ||
-    combined.includes("הפועל ירושלים") ||
-    (combined.includes("כדורסל") && !combined.includes("nba") && !combined.includes("אירופה"))
+    hasAny(text, ["נבחרת ישראל", "נבחרת הנוער", "רן בן שמעון", "בן שמעון", "גאנדלמן", "אלי דסה"]) ||
+    (text.includes("ישראל") && hasAny(text, ["מוקדמות מונדיאל", "ליגת האומות", "מוקדמות היורו"])) ||
+    (text.includes("נבחרת") && hasAny(text, ["אוסקר גלוך", "גלוך", "מנור סולומון", "דניאל פרץ", "ענאן חלאילי", "התאחדות"]))
   ) {
     return {
-      category: "israeli-basketball",
-      categoryLabel: "כדורסל ישראלי",
-      badge: "ליגת ווינר סל",
+      category: "israeli-football",
+      categoryLabel: CATEGORY_LABELS["israeli-football"],
+      competitionBadge: "נבחרת ישראל",
     };
   }
 
-  // 3. EuroLeague
+  // 3. EuroLeague & European Basketball
   if (
-    combined.includes("יורוליג") ||
-    combined.includes("euroleague") ||
-    (combined.includes("מכבי תל אביב") && combined.includes("אירופה"))
+    hasAny(text, [
+      "יורוליג",
+      "euroleague",
+      "יורוקאפ",
+      "eurocup",
+      "פיינל פור",
+      "עודד קטש",
+      "בולדווין",
+      "ווייד בולדווין",
+      "תמיר בלאט",
+      "סורקין",
+      "ג'יילן הורד",
+      "איטודיס",
+      "itoudis",
+      "ג'ונתן מוטלי",
+      "עופר ינאי",
+      "פנרבחצ'ה",
+      "פנאתינייקוס",
+      "פנאתינאיקוס",
+    ]) ||
+    (text.includes("קטש") && text.includes("מכבי")) ||
+    (text.includes("אולימפיאקוס") && hasAny(text, ["כדורסל", "יורוליג", "מכבי", "ברצוקאס"]))
   ) {
     return {
       category: "euroleague",
-      categoryLabel: "יורוליג",
-      badge: "EuroLeague",
+      categoryLabel: CATEGORY_LABELS.euroleague,
+      competitionBadge:
+        text.includes("יורוקאפ") || text.includes("eurocup") ? "יורוקאפ" : "יורוליג",
     };
   }
 
-  // 4. NBA & US Basketball
-  if (
-    sourceId === "espn" ||
-    combined.includes("nba") ||
-    combined.includes("דונצ'יץ'") ||
-    combined.includes("doncic") ||
-    combined.includes("curry") ||
-    combined.includes("קרי") ||
-    combined.includes("lebron") ||
-    combined.includes("לייקרס") ||
-    combined.includes("סלטיקס")
-  ) {
+  // 4. NBA
+  if (isNbaContext) {
     return {
       category: "nba",
-      categoryLabel: "NBA",
-      badge: "NBA",
+      categoryLabel: CATEGORY_LABELS.nba,
+      competitionBadge: "NBA",
     };
   }
 
-  // 5. World & European Football (Cristiano Ronaldo, Mo Salah, Rangers, Maresca, Liverpool, etc.)
-  const isWorldFootballKeyword =
-    combined.includes("רונאלדו") ||
-    combined.includes("כריסטיאנו") ||
-    combined.includes("מסי") ||
-    combined.includes("סאלח") ||
-    combined.includes("salah") ||
-    combined.includes("ריינג'רס") ||
-    combined.includes("rangers") ||
-    combined.includes("fa cup") ||
-    combined.includes("הגביע האנגלי") ||
-    combined.includes("פרמייר ליג") ||
-    combined.includes("premier league") ||
-    combined.includes("ליגת האלופות") ||
-    combined.includes("champions league") ||
-    combined.includes("ריאל מדריד") ||
-    combined.includes("ברצלונה") ||
-    combined.includes("ליברפול") ||
-    combined.includes("סיטי") ||
-    combined.includes("ארסנל") ||
-    combined.includes("סקוטלנד") ||
-    combined.includes("scotland") ||
-    combined.includes("maresca");
+  // 5. Israeli Basketball
+  if (
+    hasAny(text, [
+      "ליגת ווינר סל",
+      "ווינר סל",
+      "איגוד הכדורסל",
+      "גביע המדינה בכדורסל",
+      "הפועל חולון",
+      "בני הרצליה",
+      "עירוני נס ציונה",
+      "מכבי רמת גן",
+      "הפועל גליל עליון",
+      "אליצור נתניה",
+      "הפועל עפולה",
+      "גיא גודס",
+      "דני פרנקו",
+      "יונתן אלון",
+      "קרוניץ'",
+      "פיני גרשון",
+      "דייויד בלאט",
+    ]) ||
+    hasAny(text, ["כדורסל", "ריבאונדים", "שלשות", "היכל מנורה", "דאנק"])
+  ) {
+    return {
+      category: "israeli-basketball",
+      categoryLabel: CATEGORY_LABELS["israeli-basketball"],
+      competitionBadge: "ליגת ווינר סל",
+    };
+  }
 
-  if (isInternational || isWorldFootballKeyword) {
-    let badge = "כדורגל עולמי";
-    if (combined.includes("fa cup") || combined.includes("הגביע האנגלי")) badge = "הגביע האנגלי • FA Cup";
-    else if (combined.includes("ריינג'רס") || combined.includes("rangers")) badge = "סקוטלנד • Rangers";
-    else if (combined.includes("פרמייר ליג") || combined.includes("premier league") || combined.includes("maresca") || combined.includes("סאלח") || combined.includes("salah")) badge = "פרמייר ליג";
-    else if (combined.includes("רונאלדו") || combined.includes("כריסטיאנו")) badge = "כדורגל עולמי • רונאלדו";
-    else if (combined.includes("אלופות") || combined.includes("champions")) badge = "ליגת האלופות";
+  // 6. Global Individual / Other Sports (Check European football stars first so Ronaldinho never matches Tennis!)
+  const isClearFootballEntity = hasAny(text, [
+    "רונאלדיניו",
+    "רונאלדו",
+    "מסי",
+    "אמבפה",
+    "ויניסיוס",
+    "ברצלונה",
+    "ריאל מדריד",
+    "פרמייר ליג",
+    "ליגת האלופות",
+    "כדורגל",
+  ]);
+  const isAfcWimbledon = text.includes("afc wimbledon") || text.includes("league one") || text.includes("efl");
+  if (
+    !isAfcWimbledon &&
+    !isClearFootballEntity &&
+    article.feedHint !== "football" &&
+    (hasAny(text, [
+      "טניס",
+      "ווימבלדון",
+      "רולאן גארוס",
+      "אוסטרליה הפתוחה",
+      "גראנד סלאם",
+      "מדורגת",
+      "אלקראס",
+      "ג'וקוביץ'",
+      "סבאלנקה",
+      "שוויונטק",
+      "אנדרייבה",
+      "סביטולינה",
+    ]) || /\b(tennis|atp|wta|wimbledon)\b/i.test(text))
+  ) {
+    return {
+      category: "global-stories",
+      categoryLabel: CATEGORY_LABELS["global-stories"],
+      competitionBadge: "טניס עולמי",
+    };
+  }
+
+  if (
+    article.feedHint !== "football" &&
+    hasAny(text, ["פורמולה 1", "formula 1", "ורסטאפן", "verstappen", "המילטון", "hamilton"])
+  ) {
+    return {
+      category: "global-stories",
+      categoryLabel: CATEGORY_LABELS["global-stories"],
+      competitionBadge: "פורמולה 1",
+    };
+  }
+
+  if (
+    article.feedHint !== "football" &&
+    hasAny(text, ["אולימפיאדה", "olympic", "אתלטיקה", "athletics", "מרתון", "שחייה", "ג'ודו", "התעמלות"])
+  ) {
+    return {
+      category: "global-stories",
+      categoryLabel: CATEGORY_LABELS["global-stories"],
+      competitionBadge: "ספורט עולמי",
+    };
+  }
+
+  // 7. Explicit Israeli Domestic Football (Checked on headline/excerpt + reliable keywords)
+  const isExplicitIsraeliFootball = hasAny(text, [
+    "ליגת העל",
+    "הליגה הלאומית",
+    "גביע המדינה",
+    "מכבי חיפה",
+    "מכבי תל אביב",
+    "מכבי ת\"א",
+    "הפועל באר שבע",
+    "הפועל ב\"ש",
+    "בית\"ר ירושלים",
+    "ביתר ירושלים",
+    "הפועל תל אביב",
+    "הפועל ת\"א",
+    "הפועל חיפה",
+    "מכבי נתניה",
+    "בני סכנין",
+    "מ.ס. אשדוד",
+    "עירוני טבריה",
+    "קריית שמונה",
+    "מכבי פתח תקווה",
+    "הפועל ירושלים",
+    "הפועל פתח תקווה",
+    "התאחדות הכדורגל",
+    "ליאור רפאלוב",
+    "רפאלוב",
+    "ברק בכר",
+    "רוני לוי",
+    "יוסי אבוקסיס",
+    "ברק יצחקי",
+    "ערן זהבי",
+    "דיא סבע",
+    "ירדן שועה",
+    "דור תורג'מן",
+    "אליניב ברדה",
+    "מסאי דגו",
+    "רן קוז'וק",
+  ]);
+
+  if (isExplicitIsraeliFootball && article.feedHint !== "football" && !article.isInternational) {
+    return {
+      category: "israeli-football",
+      categoryLabel: CATEGORY_LABELS["israeli-football"],
+      competitionBadge: "ליגת העל",
+    };
+  }
+
+  // 8. European & World Football (Clubs + Foreign National Teams)
+  const isEuropeanFootball =
+    article.feedHint === "football" ||
+    hasAny(text, [
+      "ליגת האלופות",
+      "champions league",
+      "הליגה האירופית",
+      "europa league",
+      "פרמייר ליג",
+      "premier league",
+      "לה ליגה",
+      "la liga",
+      "סרייה א",
+      "serie a",
+      "בונדסליגה",
+      "bundesliga",
+      "ארסנל",
+      "arsenal",
+      "ליברפול",
+      "liverpool",
+      "מנצ'סטר סיטי",
+      "manchester city",
+      "man city",
+      "מנצ'סטר יונייטד",
+      "manchester united",
+      "man utd",
+      "צ'לסי",
+      "chelsea",
+      "ניוקאסל",
+      "newcastle",
+      "אסטון וילה",
+      "aston villa",
+      "ריאל מדריד",
+      "real madrid",
+      "ברצלונה",
+      "barcelona",
+      "אתלטיקו מדריד",
+      "atletico",
+      "באיירן מינכן",
+      "bayern",
+      "דורטמונד",
+      "dortmund",
+      "פ.ס.ז'",
+      "psg",
+      "יובנטוס",
+      "juventus",
+      "אינטר",
+      "inter milan",
+      "מילאן",
+      "ac milan",
+      "נאפולי",
+      "napoli",
+      "ריינג'רס",
+      "rangers",
+      "סלטיק",
+      "celtic",
+      "גווארדיולה",
+      "guardiola",
+      "ארטטה",
+      "arteta",
+      "ארנה סלוט",
+      "arne slot",
+      "מרסקה",
+      "maresca",
+      "אמורים",
+      "amorim",
+      "אמבפה",
+      "mbappe",
+      "ויניסיוס",
+      "vinicius",
+      "בלינגהאם",
+      "bellingham",
+      "יאמאל",
+      "yamal",
+      "פליק",
+      "flick",
+      "אנצ'לוטי",
+      "ancelotti",
+      "רונאלדו",
+      "ronaldo",
+      "רונאלדיניו",
+      "מסי",
+      "messi",
+      "מו סאלח",
+      "salah",
+      "הולאנד",
+      "haaland",
+      "טוכל",
+      "tuchel",
+      "הארי קיין",
+      "kane",
+      "נבחרת איטליה",
+      "נבחרת פורטוגל",
+      "נבחרת אנגליה",
+      "נבחרת ספרד",
+      "נבחרת צרפת",
+      "נבחרת גרמניה",
+      "נבחרת ברזיל",
+      "נבחרת ארגנטינה",
+      "נבחרת הולנד",
+      "מונדיאל",
+      "world cup",
+      "ליגת האומות",
+      "nations league",
+      "fa cup",
+    ]);
+
+  if (isEuropeanFootball) {
+    let badge = "כדורגל אירופי ועולמי";
+    if (hasAny(text, ["ליגת האלופות", "champions league"])) badge = "ליגת האלופות";
+    else if (hasAny(text, ["fa cup", "הגביע האנגלי"])) badge = "הגביע האנגלי · FA Cup";
+    else if (
+      hasAny(text, [
+        "פרמייר ליג",
+        "premier league",
+        "ארסנל",
+        "arsenal",
+        "ליברפול",
+        "liverpool",
+        "מנצ'סטר סיטי",
+        "man city",
+        "מנצ'סטר יונייטד",
+        "man utd",
+        "צ'לסי",
+        "chelsea",
+        "ניוקאסל",
+        "אסטון וילה",
+        "גווארדיולה",
+        "מרסקה",
+        "הארי קיין",
+      ])
+    ) {
+      badge = "פרמייר ליג";
+    } else if (
+      hasAny(text, [
+        "לה ליגה",
+        "la liga",
+        "ריאל מדריד",
+        "real madrid",
+        "ברצלונה",
+        "barcelona",
+        "אמבפה",
+        "ויניסיוס",
+        "יאמאל",
+      ])
+    ) {
+      badge = "לה ליגה";
+    } else if (
+      hasAny(text, [
+        "נבחרת",
+        "מונדיאל",
+        "world cup",
+        "ליגת האומות",
+        "nations league",
+        "פורטוגל",
+        "portugal",
+        "ספרד",
+        "spain",
+        "איטליה",
+      ])
+    ) {
+      badge = "נבחרות ומונדיאל";
+    }
 
     return {
       category: "uefa-tournaments",
-      categoryLabel: "אירופה ומפעלים",
-      badge,
+      categoryLabel: CATEGORY_LABELS["uefa-tournaments"],
+      competitionBadge: badge,
     };
   }
 
-  // 6. Israeli Football
+  // Safe fallbacks — never label unknown news as ליגת העל
+  if (article.isInternational) {
+    return {
+      category: "uefa-tournaments",
+      categoryLabel: CATEGORY_LABELS["uefa-tournaments"],
+      competitionBadge: "כדורגל עולמי",
+    };
+  }
+
   return {
-    category: "israeli-football",
-    categoryLabel: "כדורגל ישראלי",
-    badge: "ליגת העל",
+    category: "global-stories",
+    categoryLabel: CATEGORY_LABELS["global-stories"],
+    competitionBadge: "חדשות ספורט",
   };
 }
 
-// Determine Story Type: In-depth Story / Feature vs. Short Breaking News
-function determineStoryType(headline, paragraphs) {
-  const text = (headline + " " + paragraphs.join(" ")).toLowerCase();
-  const totalLength = paragraphs.join(" ").length;
+// =========================================================================
+// Bilingual Canonical Feature Extractor (Headline-Focused to stop snowballs)
+// =========================================================================
+const BILINGUAL_CONCEPTS = [
+  // Clubs & National Teams
+  { id: "TEAM_TOTTENHAM", type: "team", terms: ["טוטנהאם", "tottenham", "hotspur", "spurs"] },
+  { id: "TEAM_ISRAEL_NT", type: "team", terms: ["נבחרת ישראל", "נבחרת הנוער", "בן שמעון", "israel national"] },
+  { id: "TEAM_MACCABI_HAIFA", type: "team", terms: ["מכבי חיפה", "ליאור רפאלוב", "רפאלוב", "maccabi haifa"] },
+  { id: "TEAM_MACCABI_TA", type: "team", terms: ["מכבי תל אביב", "מכבי ת\"א", "maccabi tel aviv"] },
+  { id: "TEAM_HAPOEL_TA", type: "team", terms: ["הפועל תל אביב", "הפועל ת\"א", "hapoel tel aviv"] },
+  { id: "TEAM_HAPOEL_BS", type: "team", terms: ["הפועל באר שבע", "הפועל ב\"ש", "באר שבע"] },
+  { id: "TEAM_BEITAR", type: "team", terms: ["בית\"ר ירושלים", "ביתר ירושלים"] },
+  { id: "TEAM_HAPOEL_HOLON", type: "team", terms: ["הפועל חולון"] },
+  { id: "TEAM_REAL_MADRID", type: "team", terms: ["ריאל מדריד", "real madrid"] },
+  { id: "TEAM_BARCELONA", type: "team", terms: ["ברצלונה", "בארסה", "barcelona", "barca"] },
+  { id: "TEAM_LIVERPOOL", type: "team", terms: ["ליברפול", "liverpool", "anfield"] },
+  { id: "TEAM_MAN_CITY", type: "team", terms: ["מנצ'סטר סיטי", "manchester city", "man city"] },
+  { id: "TEAM_MAN_UTD", type: "team", terms: ["מנצ'סטר יונייטד", "manchester united", "man utd"] },
+  { id: "TEAM_ARSENAL", type: "team", terms: ["ארסנל", "arsenal"] },
+  { id: "TEAM_CHELSEA", type: "team", terms: ["צ'לסי", "chelsea"] },
+  { id: "TEAM_ASTON_VILLA", type: "team", terms: ["אסטון וילה", "aston villa"] },
+  { id: "TEAM_LEEDS", type: "team", terms: ["לידס", "leeds"] },
+  { id: "TEAM_CRYSTAL_PALACE", type: "team", terms: ["קריסטל פאלאס", "crystal palace"] },
+  { id: "TEAM_EVERTON", type: "team", terms: ["אברטון", "everton"] },
+  { id: "TEAM_PORTUGAL", type: "team", terms: ["פורטוגל", "portugal"] },
+  { id: "TEAM_DENMARK", type: "team", terms: ["דנמרק", "denmark"] },
+  { id: "TEAM_SPAIN", type: "team", terms: ["נבחרת ספרד", "spain"] },
+  { id: "TEAM_ENGLAND", type: "team", terms: ["נבחרת אנגליה", "england"] },
+  { id: "TEAM_BRAZIL", type: "team", terms: ["ברזיל", "brazil"] },
+  { id: "TEAM_JAPAN", type: "team", terms: ["יפן", "japan"] },
+  { id: "TEAM_BLAZERS", type: "team", terms: ["פורטלנד", "blazers"] },
+  { id: "TEAM_LAKERS", type: "team", terms: ["לייקרס", "lakers"] },
+  { id: "TEAM_WARRIORS", type: "team", terms: ["גולדן סטייט", "warriors"] },
+  { id: "TEAM_CELTICS", type: "team", terms: ["סלטיקס", "celtics"] },
 
-  const isEditorial =
-    text.includes("ריאיון") ||
-    text.includes("ראיון") ||
-    text.includes("טור דעה") ||
-    text.includes("טור:") ||
-    text.includes("שיעור באלכימיה") ||
-    text.includes("ניתוח") ||
-    text.includes("מאחורי הקלעים") ||
-    text.includes("מיוחד:") ||
-    text.includes("אובריגדו") ||
-    text.includes("הסיפור") ||
-    text.includes("inside") ||
-    text.includes("analysis");
+  // Specific People
+  { id: "PERSON_BEN_SHIMON", type: "person", terms: ["רן בן שמעון", "בן שמעון", "ben shimon"] },
+  { id: "PERSON_GLOUKH", type: "person", terms: ["גלוך", "gloukh"] },
+  { id: "PERSON_DANIEL_PERETZ", type: "person", terms: ["דניאל פרץ"] },
+  { id: "PERSON_BACHAR", type: "person", terms: ["ברק בכר", "בכר"] },
+  { id: "PERSON_KATASH", type: "person", terms: ["עודד קטש", "קטש", "kattash"] },
+  { id: "PERSON_ITOUDIS", type: "person", terms: ["איטודיס", "itoudis"] },
+  { id: "PERSON_POCHETTINO", type: "person", terms: ["פוצ'טינו", "pochettino"] },
+  { id: "PERSON_POSTECOGLOU", type: "person", terms: ["פוסטקוגלו", "postecoglou"] },
+  { id: "PERSON_TUDOR", type: "person", terms: ["איגור טודור", "tudor"] },
+  { id: "PERSON_DE_LA_FUENTE", type: "person", terms: ["דה לה פואנטה", "de la fuente"] },
+  { id: "PERSON_TUCHEL", type: "person", terms: ["טוכל", "tuchel"] },
+  { id: "PERSON_KANE", type: "person", terms: ["הארי קיין", "harry kane"] },
+  { id: "PERSON_MARESCA", type: "person", terms: ["מרסקה", "maresca"] },
+  { id: "PERSON_GUARDIOLA", type: "person", terms: ["גווארדיולה", "guardiola"] },
+  { id: "PERSON_SALAH", type: "person", terms: ["מו סאלח", "סאלח", "salah"] },
+  { id: "PERSON_YAMAL", type: "person", terms: ["יאמאל", "yamal"] },
+  { id: "PERSON_RONALDO", type: "person", terms: ["רונאלדו", "ronaldo"] },
+  { id: "PERSON_RONALDINHO", type: "person", terms: ["רונאלדיניו", "ronaldinho"] },
+  { id: "PERSON_AVDIJA", type: "person", terms: ["דני אבדיה", "אבדיה", "avdija"] },
+  { id: "PERSON_DONCIC", type: "person", terms: ["דונצ'יץ'", "דונציץ", "doncic"] },
+  { id: "PERSON_CURRY", type: "person", terms: ["סטף קרי", "סטפן קרי", "stephen curry"] },
+  { id: "PERSON_LEBRON", type: "person", terms: ["לברון ג'יימס", "לברון", "lebron"] },
+  { id: "PERSON_JOKIC", type: "person", terms: ["יוקיץ'", "jokic"] },
+  { id: "PERSON_GIANNIS", type: "person", terms: ["יאניס", "giannis"] },
+];
 
-  if (paragraphs.length >= 5 || totalLength > 1100 || isEditorial) {
-    return "story"; // Magazine / Story -> TTL 7 days
+const STOPWORDS = new Set([
+  // Generic Hebrew & sports filler
+  "את", "של", "על", "עם", "לא", "כי", "אם", "גם", "רק", "עוד", "אחר", "אחרי",
+  "לפני", "תחת", "בין", "אל", "מן", "זה", "זאת", "אלה", "הוא", "היא", "הם", "הן",
+  "אני", "אנחנו", "כל", "כבר", "מאוד", "יותר", "פחות", "נגד", "מול", "אצל", "כמו",
+  "אבל", "או", "אז", "פה", "שם", "שוב", "תוך", "עד", "יכול", "צריך", "רוצה", "אמר",
+  "אומרת", "טוען", "דיווח", "פרסום", "ראשון", "רשמי", "צפו", "ספורט", "כדורגל", "כדורסל",
+  "נבחרת", "ליגת", "האומות", "מוקדמות", "מונדיאל", "יורו", "פרמייר", "הליגה", "מחזור",
+  "משחק", "ניצחון", "הפסד", "תיקו", "שער", "דקות", "נקודות", "כדור", "שחקן", "קבוצה",
+  "ישראל", "משחקים", "עונה", "עונתי",
+  "חיפה", "מכבי", "הפועל", "תל", "אביב", "ברצלונה", "בארסה", "מדריד", "טוטנהאם",
+  "פורטוגל", "אנגליה", "ספרד", "צרפת", "צ'לסי", "ארסנל", "ליברפול", "סיטי", "יונייטד",
+  "barca", "barcelona", "tottenham", "spurs", "hotspur", "chelsea", "arsenal",
+  // Generic English & sports filler
+  "the", "and", "for", "with", "that", "this", "from", "have", "has", "will", "are",
+  "was", "were", "been", "about", "after", "before", "over", "under", "into", "your",
+  "their", "our", "they", "what", "when", "where", "who", "how", "why", "could",
+  "would", "should", "says", "said", "report", "news", "latest", "update", "watch",
+  "talking", "points", "premier", "league", "nations", "world", "cup", "football",
+  "soccer", "match", "manager", "coach", "player", "win", "loss", "draw", "against",
+  "over", "under", "weekend", "things", "look", "out", "live", "roundup",
+]);
+
+function normalizeToken(token) {
+  let t = token
+    .toLowerCase()
+    .replace(/["'״׳.,:;!?()[\]{}–—\-/\\]/g, "")
+    .trim();
+  if (!t || t.length < 3) return "";
+
+  const isHebrew = /[\u0590-\u05ff]/.test(t);
+  if (isHebrew && t.length >= 5) {
+    for (const prefix of ["וה", "שה", "בה", "לה", "מה", "כה"]) {
+      if (t.startsWith(prefix) && t.length - prefix.length >= 3) {
+        t = t.slice(prefix.length);
+        break;
+      }
+    }
+  }
+  if (isHebrew && t.length >= 4) {
+    for (const prefix of ["ה", "ו", "ש", "ב", "ל", "מ", "כ"]) {
+      if (t.startsWith(prefix) && t.length - 1 >= 3) {
+        t = t.slice(1);
+        break;
+      }
+    }
   }
 
-  return "breaking"; // Breaking update -> TTL 12 hours
+  if (t.length < 3 || STOPWORDS.has(t)) return "";
+  return t;
 }
 
-// Extract full article paragraphs using Mozilla Readability
-async function extractFullArticle(url) {
-  if (!url) return [];
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 6000);
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      },
-    });
-    clearTimeout(timer);
-    if (!res.ok) return [];
-
-    const html = await res.text();
-    const doc = new JSDOM(html, { url });
-    const reader = new Readability(doc.window.document);
-    const parsed = reader.parse();
-
-    const $ = cheerio.load(parsed?.content || html);
-    $("script, style, noscript, nav, header, footer, .ad-banner, .comments").remove();
-
-    const pList = $("p, .text-content, .text-block, [itemprop='articleBody'] p, .article-content p")
-      .map((i, el) => $(el).text().replace(/\s+/g, " ").trim())
-      .get()
-      .filter(t => t.length > 25 && !t.includes("cookie") && !t.includes("להורדת האפליקציה") && !t.includes("כל הזכויות"));
-
-    return pList.slice(0, 15);
-  } catch (err) {
-    return [];
+function tokenizeRoots(text = "") {
+  const roots = new Set();
+  for (const w of String(text).split(/\s+/)) {
+    const norm = normalizeToken(w);
+    if (norm) roots.add(norm);
   }
+  return roots;
 }
 
-// STRICT Entity Extraction from HEADLINE ONLY (Prevents mixing Doncic with Curry!)
-function extractPrimaryHeadlineEntity(headline) {
-  const h = headline.toLowerCase();
+function extractCanonicalFeatures(article) {
+  // Inspect headline + first 100 chars of excerpt ONLY so passing rival mentions don't pollute concepts
+  const focusText = `${article.headline} ${(article.excerpt || "").slice(0, 100)}`.toLowerCase();
+  const isNba = article.category === "nba";
+  const concepts = new Set();
+  const teamConcepts = [];
+  const personConcepts = [];
 
-  // NBA distinct players:
-  if (h.includes("דונצ'יץ'") || h.includes("דונציץ") || h.includes("doncic")) return "doncic";
-  if (h.includes("קרי") || h.includes("curry")) return "curry";
-  if (h.includes("לברון") || h.includes("james") || h.includes("lebron")) return "lebron";
-  if (h.includes("פורזינגיס") || h.includes("porzingis")) return "porzingis";
+  for (const entry of BILINGUAL_CONCEPTS) {
+    if (entry.id === "TEAM_TOTTENHAM" && isNba) continue;
+    if (
+      entry.terms.some((term) => {
+        if (term === "spurs" && focusText.includes("san antonio")) return false;
+        return focusText.includes(term);
+      })
+    ) {
+      concepts.add(entry.id);
+      if (entry.type === "team" && !teamConcepts.includes(entry.id)) teamConcepts.push(entry.id);
+      if (entry.type === "person" && !personConcepts.includes(entry.id)) {
+        personConcepts.push(entry.id);
+      }
+    }
+  }
 
-  // Israeli football / coaches:
-  if (h.includes("הפועל תל אביב") || h.includes("הפועל ת\"א") || h.includes("הפועל ת'א")) return "hapoel_ta";
-  if (h.includes("מסאי דגו") || h.includes("ברוך דגו") || (h.includes("דגו") && h.includes("רמת גן"))) return "dego";
-  if (h.includes("דניאל פרץ") || (h.includes("פרץ") && h.includes("צור"))) return "daniel_peretz";
-  if (h.includes("בכר") || h.includes("ברק בכר")) return "barak_bachar";
-  if (h.includes("יצחקי") || h.includes("ברק יצחקי")) return "itzhaki";
-  if (h.includes("באר שבע") || h.includes("ב\"ש")) return "hapoel_bs";
-  if (h.includes("חיפה") && h.includes("עודה")) return "hapoel_haifa_ref";
+  if (article.category === "tottenham" && !concepts.has("TEAM_TOTTENHAM")) {
+    concepts.add("TEAM_TOTTENHAM");
+    teamConcepts.push("TEAM_TOTTENHAM");
+  }
 
-  // Basketball:
-  if (h.includes("חולון") || h.includes("קרוניץ'") || h.includes("קרוניץ")) return "holon_krunic";
+  const headlineRoots = tokenizeRoots(article.headline);
 
-  // European / World football:
-  if (h.includes("maresca") || h.includes("מרסקה")) return "maresca";
-  if (h.includes("רונאלדו") || h.includes("כריסטיאנו")) return "ronaldo";
-  if (h.includes("סאלח") || h.includes("salah")) return "salah";
-  if (h.includes("ריינג'רס") || h.includes("rangers")) return "rangers";
-  if (h.includes("fa cup") || h.includes("הגביע האנגלי")) return "fa_cup";
+  return {
+    concepts,
+    teamConcepts,
+    personConcepts,
+    headlineRoots,
+    primaryTeamConcept: teamConcepts[0] || null,
+  };
+}
 
-  // Tennis:
-  if (h.includes("המדורגת מספר 1") || h.includes("המדורגת מספר") || h.includes("פרשה מהטורניר")) return "tennis_no1";
+function countIntersection(setA, setB) {
+  let c = 0;
+  for (const item of setA) {
+    if (setB.has(item)) c++;
+  }
+  return c;
+}
 
+function areCategoriesCompatible(catA, catB) {
+  if (catA === catB) return true;
+  const footballCats = new Set(["israeli-football", "uefa-tournaments", "tottenham"]);
+  return footballCats.has(catA) && footballCats.has(catB);
+}
+
+function shouldMergeArticles(anchor, candidate) {
+  if (!areCategoriesCompatible(anchor.category, candidate.category)) return false;
+
+  const fA = anchor.features;
+  const fB = candidate.features;
+
+  // All Israel National Team coverage groups cleanly under a unified topic cluster
+  if (fA.concepts.has("TEAM_ISRAEL_NT") && fB.concepts.has("TEAM_ISRAEL_NT")) {
+    return true;
+  }
+
+  const sharedConcepts = countIntersection(fA.concepts, fB.concepts);
+  if (sharedConcepts >= 2) return true;
+
+  const sharedPersons = fA.personConcepts.filter((p) => fB.personConcepts.includes(p));
+  if (sharedPersons.length >= 1) return true;
+
+  const sharedHeadlineRoots = countIntersection(fA.headlineRoots, fB.headlineRoots);
+  const sharedTeams = fA.teamConcepts.filter((t) => fB.teamConcepts.includes(t));
+
+  if (sharedTeams.length >= 1 && sharedHeadlineRoots >= 1) return true;
+
+  const unionSize = fA.headlineRoots.size + fB.headlineRoots.size - sharedHeadlineRoots;
+  const jaccard = unionSize > 0 ? sharedHeadlineRoots / unionSize : 0;
+  if (sharedHeadlineRoots >= 2 && jaccard >= 0.3) return true;
+
+  return false;
+}
+
+function dedupeClusterArticles(articles) {
+  const seen = new Set();
+  const out = [];
+  const sorted = [...articles].sort((a, b) => {
+    if (a.sourceLang === "he" && b.sourceLang !== "he") return -1;
+    if (b.sourceLang === "he" && a.sourceLang !== "he") return 1;
+    return (b.wordCount || 0) - (a.wordCount || 0);
+  });
+
+  for (const art of sorted) {
+    const key = `${art.sourceId}:${canonicalizeUrl(art.originalUrl) || art.headline.slice(0, 40)}`;
+    if (seen.has(key)) continue;
+    const sameSourceCount = out.filter((x) => x.sourceId === art.sourceId).length;
+    if (sameSourceCount >= 2) continue;
+    seen.add(key);
+    out.push(art);
+  }
+  return out;
+}
+
+function consolidateIsraelNtFloods(clusters) {
+  const ntClusters = [];
+  const others = [];
+  for (const cl of clusters) {
+    if (cl.some((a) => a.features?.concepts?.has("TEAM_ISRAEL_NT"))) {
+      ntClusters.push(cl);
+    } else {
+      others.push(cl);
+    }
+  }
+  if (ntClusters.length > 1) {
+    const merged = dedupeClusterArticles(ntClusters.flat()).slice(0, 8);
+    console.log(
+      `  🔗 Consolidated ${ntClusters.length} Israel NT clusters -> 1 unified card (${merged.length} sources)`
+    );
+    others.push(merged);
+  } else {
+    others.push(...ntClusters);
+  }
+  return others;
+}
+
+function clusterDeterministically(articles) {
+  const clusters = [];
+  const assigned = new Set();
+
+  for (let i = 0; i < articles.length; i++) {
+    if (assigned.has(i)) continue;
+    assigned.add(i);
+    const anchor = articles[i];
+    const group = [anchor];
+
+    // Compare against the cluster ANCHOR only (prevents transitive snowball merges)
+    for (let j = i + 1; j < articles.length; j++) {
+      if (assigned.has(j)) continue;
+      if (shouldMergeArticles(anchor, articles[j])) {
+        group.push(articles[j]);
+        assigned.add(j);
+        console.log(
+          `  🔗 MERGE: [${anchor.sourceName}] "${anchor.headline.slice(0, 28)}..." + [${articles[j].sourceName}] "${articles[j].headline.slice(0, 28)}..."`
+        );
+      }
+    }
+    clusters.push(group);
+  }
+
+  return consolidateIsraelNtFloods(clusters);
+}
+
+// =========================================================================
+// Tier A: Gemini Flash Cascade for Bilingual Clustering & Hebrew Summaries
+// =========================================================================
+async function tryGeminiClusteringAndSynthesis(articles) {
+  if (!GEMINI_API_KEY || articles.length === 0) {
+    console.log("No GEMINI_API_KEY configured — using Tier B Deterministic Clusterer.");
+    return null;
+  }
+
+  const compactInput = articles.map((a, idx) => ({
+    i: idx,
+    src: a.sourceName,
+    lang: a.sourceLang,
+    cat: a.category,
+    hint: a.feedHint,
+    title: a.headline,
+    desc: (a.excerpt || "").slice(0, 140),
+  }));
+
+  const prompt = `You are the Chief Sports Editor of SportPulse, a Hebrew sports news app.
+Analyze these ${compactInput.length} scraped articles (Hebrew & English) and:
+1. Group items reporting the EXACT SAME event, match, transfer, dismissal, or unified ongoing topic (including cross-lingual Hebrew + English matches! E.g., Israel National Team coverage merges cleanly; Tottenham Leeds/Crystal Palace match reports merge with BBC/Guardian Spurs reports of the same match/story).
+2. STRICT: Never dump unrelated stories together just because they share a league or country (keep Tottenham Leeds separate from Tottenham Crystal Palace; keep Portugal vs Denmark separate from Spain vs England; keep Doncic separate from Giannis/Jokic/Avdija). Max 7 articles per cluster unless Israel NT.
+3. For EVERY cluster, write an accurate, natural journalistic Hebrew headline ("headlineHe") and a crisp 2-sentence Hebrew summary ("summaryHe") strictly grounded in the source items (no invented scores or facts). Translating English titles/summaries cleanly into Hebrew makes BBC/The Guardian/Sky Sports/Cartilage/ESPN cards readable immediately in Hebrew!
+4. Assign the exact "category" from ["tottenham", "uefa-tournaments", "israeli-football", "euroleague", "nba", "israeli-basketball", "global-stories"] and a precise Hebrew "competitionBadge" (NEVER label foreign football, NBA, or tennis as "ליגת העל"; AFC Wimbledon is English football, NOT tennis!).
+5. Return every input index i (0..${compactInput.length - 1}) exactly once across clusters.
+
+Return ONLY valid JSON:
+{
+  "clusters": [
+    {
+      "articleIndices": [0, 2],
+      "headlineHe": "...",
+      "summaryHe": "...",
+      "category": "tottenham",
+      "competitionBadge": "טוטנהאם · פרמייר ליג"
+    }
+  ]
+}
+
+Items:
+${JSON.stringify(compactInput)}`;
+
+  for (const modelName of GEMINI_MODEL_CASCADE) {
+    try {
+      console.log(`Calling ${modelName} for bilingual clustering & Hebrew synthesis (${compactInput.length} items)...`);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 50000);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`,
+        {
+          method: "POST",
+          signal: ctrl.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.15,
+            },
+          }),
+        }
+      );
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        const errBody = await res.text();
+        console.warn(`${modelName} HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+        continue;
+      }
+
+      const payload = await res.json();
+      const rawJsonText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawJsonText) {
+        console.warn(`${modelName} returned empty content.`);
+        continue;
+      }
+
+      const parsed = JSON.parse(rawJsonText);
+      if (!Array.isArray(parsed?.clusters)) {
+        console.warn(`${modelName} JSON missing clusters array.`);
+        continue;
+      }
+
+      console.log(`✨ ${modelName} succeeded: returned ${parsed.clusters.length} bilingual clusters.`);
+      return parsed.clusters;
+    } catch (err) {
+      console.warn(`${modelName} error:`, err.message);
+    }
+  }
+
+  console.warn("All Gemini models temporarily unavailable — using Tier B Deterministic Clusterer.");
   return null;
 }
 
+function buildStoryObject(clusterArticles, overrides = {}) {
+  const cleanedArticles = dedupeClusterArticles(clusterArticles);
+  const hebrewArticle = cleanedArticles.find((a) => a.sourceLang === "he");
+  const primary = hebrewArticle || cleanedArticles[0];
+  const withImage = cleanedArticles.find((a) => a.imageUrl) || primary;
+
+  // Choose category by majority/anchor vote rather than letting 1 outlier article hijack a cluster
+  const catCounts = new Map();
+  for (const a of cleanedArticles) {
+    catCounts.set(a.category, (catCounts.get(a.category) || 0) + 1);
+  }
+  const majorityCategory = [...catCounts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
+  const baseClassArt =
+    cleanedArticles.find((a) => a.category === majorityCategory) || primary;
+
+  const allowedCategories = new Set(Object.keys(CATEGORY_LABELS));
+  const finalCategory =
+    overrides.category && allowedCategories.has(overrides.category)
+      ? overrides.category
+      : baseClassArt.category;
+
+  let finalBadge = overrides.competitionBadge || baseClassArt.badge;
+  if (finalCategory !== "israeli-football" && String(finalBadge).includes("ליגת העל")) {
+    finalBadge = baseClassArt.badge;
+  }
+  if (finalCategory === "tottenham") {
+    finalBadge = "טוטנהאם · פרמייר ליג";
+  }
+
+  const maxWordCount = Math.max(...cleanedArticles.map((a) => a.wordCount || 0));
+  const finalStoryType = cleanedArticles.some((a) => a.storyType === "story")
+    ? "story"
+    : "breaking";
+
+  const headline = overrides.headlineHe || primary.headline;
+  const summary =
+    overrides.summaryHe ||
+    primary.excerpt ||
+    (primary.contentParagraphs && primary.contentParagraphs[0]) ||
+    headline;
+
+  const latestTs = Math.max(...cleanedArticles.map((a) => a.pubDateTimestamp || Date.now()));
+  const deterministicKey =
+    cleanedArticles
+      .map((a) => (a.features?.concepts ? [...a.features.concepts].sort().join("+") : ""))
+      .find(Boolean) || headline;
+
+  const storyId = `cluster-${makeHash(
+    finalCategory + ":" + deterministicKey + ":" + primary.originalUrl.slice(0, 60)
+  )}`;
+
+  const sanitizedArticles = cleanedArticles.map((a) => ({
+    id: a.id,
+    sourceId: a.sourceId,
+    sourceName: a.sourceName,
+    sourceLang: a.sourceLang,
+    headline: a.headline,
+    excerpt: a.excerpt || a.contentParagraphs?.[0]?.slice(0, 180) || a.headline,
+    author: a.author || "",
+    publishedAt: a.publishedAt,
+    originalUrl: a.originalUrl,
+    contentParagraphs: a.contentParagraphs,
+    wordCount: a.wordCount || 0,
+  }));
+
+  return {
+    id: storyId,
+    headline,
+    summary,
+    imageUrl: withImage.imageUrl || "/default-story-bg.jpg",
+    category: finalCategory,
+    categoryLabel: CATEGORY_LABELS[finalCategory] || baseClassArt.categoryLabel,
+    competitionBadge: finalBadge,
+    storyType: finalStoryType,
+    updatedAt: computeRelativeHebrewTime(latestTs),
+    readingTimeMinutes: Math.max(1, Math.round(maxWordCount / 220)),
+    wordCount: maxWordCount,
+    pubDateTimestamp: latestTs,
+    articles: sanitizedArticles,
+  };
+}
+
 async function run() {
-  console.log("=== SportPulse Advanced Scraping, Clustering & Retention Engine ===");
+  console.log("=== SportPulse v2.1 Dynamic Bilingual Scraping & Clustering Engine ===");
 
   const rawArticles = [];
+  const seenUrls = new Set();
 
-  // 1. Fetch RSS feeds (Walla, Ynet, BBC, ESPN)
-  for (const feed of FEEDS) {
+  // 1. Fetch RSS + Atom Feeds
+  for (const feed of RSS_FEEDS) {
     try {
-      console.log(`Scanning: ${feed.sourceName}...`);
-      const res = await fetch(feed.url, { headers: { "User-Agent": "Mozilla/5.0" } });
+      console.log(`Scanning: ${feed.sourceName} (${feed.feedHint})...`);
+      const res = await fetchWithTimeout(feed.url, 9000, true);
+      if (!res.ok) {
+        console.warn(`  Feed HTTP ${res.status} for ${feed.sourceName}`);
+        continue;
+      }
       const xml = await res.text();
+      if (!xml || xml.length < 100) {
+        console.warn(`  Empty XML body for ${feed.sourceName}`);
+        continue;
+      }
       const parsed = parser.parse(xml);
-      const items = parsed?.rss?.channel?.item || [];
-      const list = Array.isArray(items) ? items : [items];
 
-      for (const item of list.slice(0, 6)) {
-        const headline = String(item.title || "").trim();
-        const excerpt = String(item.description || "").replace(/<[^>]*>?/gm, "").trim().slice(0, 240);
-        const originalUrl = String(item.link || "").trim();
+      const rssItems = parsed?.rss?.channel?.item;
+      const atomEntries = parsed?.feed?.entry;
+      const rawList = rssItems || atomEntries || [];
+      const list = Array.isArray(rawList) ? rawList : [rawList];
+
+      let added = 0;
+      for (const item of list) {
+        if (!item || added >= feed.limit) break;
+        const headline = cleanText(decodeXmlText(item.title));
+        const descRaw = item.description || item.summary || item.content || "";
+        const excerpt = cleanText(decodeXmlText(descRaw)).slice(0, 240);
+        const linkRaw = rssItems ? decodeXmlText(item.link) : extractAtomLink(item.link);
+        const originalUrl = canonicalizeUrl(linkRaw);
+
+        if (!headline || headline.length < 8 || !originalUrl) continue;
+        if (seenUrls.has(originalUrl)) continue;
+        if (isPromotionalOrNoise(headline) || isPromotionalOrNoise(excerpt)) continue;
+
+        seenUrls.add(originalUrl);
 
         let imageUrl = "";
-        if (item.enclosure && item.enclosure["@_url"]) {
-          imageUrl = item.enclosure["@_url"];
-        } else if (item["media:content"] && item["media:content"]["@_url"]) {
-          imageUrl = item["media:content"]["@_url"];
-        } else if (item["media:thumbnail"] && item["media:thumbnail"]["@_url"]) {
+        if (item.enclosure?.["@_url"]) imageUrl = item.enclosure["@_url"];
+        else if (item["media:content"]?.["@_url"]) imageUrl = item["media:content"]["@_url"];
+        else if (Array.isArray(item["media:content"]) && item["media:content"][0]?.["@_url"]) {
+          imageUrl = item["media:content"][0]["@_url"];
+        } else if (item["media:thumbnail"]?.["@_url"]) {
           imageUrl = item["media:thumbnail"]["@_url"];
         }
 
-        if (headline.length > 5) {
-          rawArticles.push({
-            sourceId: feed.sourceId,
-            sourceName: feed.sourceName,
-            sourceLang: feed.sourceLang,
-            isInternational: feed.isInternational,
-            headline,
-            excerpt,
-            originalUrl,
-            imageUrl,
-            publishedAt: item.pubDate ? new Date(item.pubDate).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" }) : "עכשיו",
-            pubDateTimestamp: item.pubDate ? new Date(item.pubDate).getTime() : Date.now(),
-          });
-        }
+        const dateStr = item.pubDate || item.published || item.updated;
+        const rawTs = dateStr ? new Date(dateStr).getTime() : Date.now();
+        const validTs = Number.isFinite(rawTs) ? rawTs : Date.now();
+
+        rawArticles.push({
+          sourceId: feed.sourceId,
+          sourceName: feed.sourceName,
+          sourceLang: feed.sourceLang,
+          isInternational: feed.isInternational,
+          feedHint: feed.feedHint,
+          headline,
+          excerpt,
+          originalUrl,
+          imageUrl: cleanImageUrl(imageUrl),
+          publishedAt: formatIsraelTime(validTs),
+          pubDateTimestamp: validTs,
+        });
+        added++;
       }
-    } catch (e) {
-      console.warn(`Feed error (${feed.sourceName}):`, e.message);
+      console.log(`  ✓ ${added} items from ${feed.sourceName}`);
+    } catch (err) {
+      console.warn(`Feed error (${feed.sourceName}):`, err.message);
     }
   }
 
-  // 2. Fetch Sport5 articles
-  const sport5Articles = await fetchSport5Articles();
+  // 2. Scrape ONE & Sport5
+  const oneArticles = await fetchOneArticles(seenUrls, 12);
+  rawArticles.push(...oneArticles);
+
+  const sport5Articles = await fetchSport5Articles(seenUrls, 10);
   rawArticles.push(...sport5Articles);
 
-  console.log(`Gathered ${rawArticles.length} raw articles. Extracting full text via Readability...`);
+  console.log(`\nTotal unique queued: ${rawArticles.length}. Extracting full articles...`);
 
-  // Extract full paragraphs and classify
-  for (const art of rawArticles) {
-    const fullParagraphs = await extractFullArticle(art.originalUrl);
-    art.contentParagraphs = fullParagraphs.length > 0 ? fullParagraphs : [art.excerpt];
+  // 3. Extract full articles & filter out empty/video-clip stubs (< 60 words) or stray off-topic Spurs RSS items
+  const BATCH_SIZE = 8;
+  for (let i = 0; i < rawArticles.length; i += BATCH_SIZE) {
+    const batch = rawArticles.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (art) => {
+        const details = await fetchFullArticleDetails(art.originalUrl, art.sourceId);
+        art.id = `art-${art.sourceId}-${makeHash(art.originalUrl)}`;
+        if (details.paragraphs.length > 0) {
+          art.contentParagraphs = details.paragraphs;
+          art.wordCount = details.wordCount;
+        } else {
+          const fallbackText = art.excerpt || art.headline;
+          art.contentParagraphs = [fallbackText];
+          art.wordCount = countWords(fallbackText);
+        }
 
-    // Accurate category & badge classification (No broken fallbacks!)
-    const classification = classifyContent(art.headline, art.excerpt, art.isInternational, art.sourceId);
-    art.category = classification.category;
-    art.categoryLabel = classification.categoryLabel;
-    art.badge = classification.badge;
+        if (!art.excerpt || art.excerpt.length < 30) {
+          art.excerpt = (details.description || art.contentParagraphs[0] || art.headline).slice(
+            0,
+            220
+          );
+        }
+        if (!art.imageUrl && details.imageUrl) art.imageUrl = details.imageUrl;
+        if (!art.author && details.author) art.author = details.author;
 
-    // Editorial vs Breaking classification
-    art.storyType = determineStoryType(art.headline, art.contentParagraphs);
+        // Filter out non-Spurs stray items from BBC Spurs feed or video-only BBC interview clips
+        const lowerFull = `${art.headline} ${art.excerpt} ${art.contentParagraphs.join(" ")}`.toLowerCase();
+        if (
+          art.feedHint === "tottenham" &&
+          !hasAny(lowerFull, TOTTENHAM_TERMS) &&
+          !lowerFull.includes("spurs")
+        ) {
+          art.skipReason = "non-spurs stray item in Spurs feed";
+          return;
+        }
+        if (art.isInternational && art.wordCount < 60) {
+          art.skipReason = `too short (${art.wordCount}w video/clip stub)`;
+          return;
+        }
 
-    // Primary entity from HEADLINE ONLY (strictly avoids mixing Doncic & Curry!)
-    art.primaryEntity = extractPrimaryHeadlineEntity(art.headline);
-
-    console.log(`• [${art.sourceName}] "${art.headline.slice(0, 32)}..." -> [${art.categoryLabel}] [${art.badge}] [${art.storyType.toUpperCase()}]`);
+        const cls = classifyCategoryAndBadge(art);
+        art.category = cls.category;
+        art.categoryLabel = cls.categoryLabel;
+        art.badge = cls.competitionBadge;
+        art.storyType = determineStoryType(
+          art.headline,
+          art.contentParagraphs,
+          art.wordCount,
+          art.sourceLang
+        );
+        art.features = extractCanonicalFeatures(art);
+      })
+    );
   }
 
-  console.log("Clustering based strictly on Primary Headline Entities...");
+  const validArticles = rawArticles.filter((a) => !a.skipReason);
+  console.log(
+    `Filtered out ${rawArticles.length - validArticles.length} thin stubs / off-topic items -> ${validArticles.length} rich articles ready.`
+  );
 
-  const clusteredStories = [];
-  const processedArticles = new Set();
+  for (const art of validArticles) {
+    console.log(
+      `• [${art.sourceName}] (${art.wordCount}w) [${art.category}] [${art.badge}] [${art.storyType}] "${art.headline.slice(0, 44)}..."`
+    );
+  }
 
-  for (let i = 0; i < rawArticles.length; i++) {
-    if (processedArticles.has(i)) continue;
-    const current = rawArticles[i];
-    processedArticles.add(i);
+  // 4. Two-Tier Bilingual Clustering & Hebrew Synthesis
+  let finalStories = [];
+  const geminiClusters = await tryGeminiClusteringAndSynthesis(validArticles);
 
-    const matchingArticles = [current];
+  if (geminiClusters && geminiClusters.length > 0) {
+    const usedIndices = new Set();
 
-    // Merge siblings ONLY if they share the exact primary headline entity
-    if (current.primaryEntity) {
-      for (let j = i + 1; j < rawArticles.length; j++) {
-        if (processedArticles.has(j)) continue;
-        const candidate = rawArticles[j];
-
+    for (const gCl of geminiClusters) {
+      if (!Array.isArray(gCl.articleIndices)) continue;
+      const clusterArts = [];
+      for (const idx of gCl.articleIndices) {
         if (
-          candidate.primaryEntity === current.primaryEntity &&
-          candidate.sourceId !== current.sourceId
+          Number.isInteger(idx) &&
+          idx >= 0 &&
+          idx < validArticles.length &&
+          !usedIndices.has(idx)
         ) {
-          matchingArticles.push(candidate);
-          processedArticles.add(j);
-          console.log(`  🔗 STRICT MERGE [${current.primaryEntity}]: [${current.sourceName}] + [${candidate.sourceName}]`);
+          clusterArts.push(validArticles[idx]);
+          usedIndices.add(idx);
         }
       }
+      if (clusterArts.length === 0) continue;
+
+      const baseCat = clusterArts[0].category;
+      const compatible = clusterArts.every((a) => areCategoriesCompatible(baseCat, a.category));
+      if (!compatible) {
+        for (const a of clusterArts) finalStories.push(buildStoryObject([a]));
+        continue;
+      }
+
+      finalStories.push(
+        buildStoryObject(clusterArts, {
+          headlineHe: gCl.headlineHe,
+          summaryHe: gCl.summaryHe,
+          category: gCl.category,
+          competitionBadge: gCl.competitionBadge,
+        })
+      );
     }
 
-    const storyId = `story-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-    const finalStoryType = matchingArticles.some(a => a.storyType === "story") ? "story" : "breaking";
-
-    clusteredStories.push({
-      id: storyId,
-      headline: current.headline,
-      summary: current.excerpt || current.headline,
-      imageUrl: current.imageUrl || "/default-story-bg.jpg",
-      category: current.category,
-      categoryLabel: current.categoryLabel,
-      competitionBadge: current.badge,
-      storyType: finalStoryType,
-      updatedAt: "עודכן עכשיו",
-      readingTimeMinutes: Math.max(2, Math.round(current.contentParagraphs.join(" ").length / 350)),
-      articles: matchingArticles,
-      createdAt: Timestamp.fromMillis(current.pubDateTimestamp),
-    });
+    const leftover = validArticles.filter((_, idx) => !usedIndices.has(idx));
+    if (leftover.length > 0) {
+      console.log(`Processing ${leftover.length} uncovered articles via Tier B...`);
+      for (const cl of clusterDeterministically(leftover)) {
+        finalStories.push(buildStoryObject(cl));
+      }
+    }
+  } else {
+    console.log("Running Tier B Deterministic Bilingual Concept & Topic Graph Clusterer...");
+    for (const cl of clusterDeterministically(validArticles)) {
+      finalStories.push(buildStoryObject(cl));
+    }
   }
 
-  console.log(`Generated ${clusteredStories.length} strictly clustered stories.`);
+  // Sort high-signal stories first
+  finalStories.sort((a, b) => {
+    const score = (s) => {
+      let pts = 0;
+      if (s.articles.length > 1) pts += 500 + s.articles.length * 100;
+      if (s.category === "tottenham") pts += 260;
+      if (s.storyType === "story") pts += 130;
+      const ageHours = Math.max(
+        0,
+        (Date.now() - (s.pubDateTimestamp || Date.now())) / 3600000
+      );
+      pts -= ageHours * 5;
+      return pts;
+    };
+    return score(b) - score(a);
+  });
 
-  // 12-Hour Retention Policy for Breaking News
+  const curatedStories = [];
+  let singleBreakingCount = 0;
+  for (const s of finalStories) {
+    if (s.articles.length === 1 && s.storyType === "breaking" && s.category !== "tottenham") {
+      if (singleBreakingCount >= 18) continue;
+      singleBreakingCount++;
+    }
+    curatedStories.push(s);
+    if (curatedStories.length >= 45) break;
+  }
+
+  console.log(
+    `\nCurated ${curatedStories.length} final stories (multi-source: ${
+      curatedStories.filter((s) => s.articles.length > 1).length
+    }, tottenham: ${
+      curatedStories.filter((s) => s.category === "tottenham").length
+    }, magazine stories: ${curatedStories.filter((s) => s.storyType === "story").length}).`
+  );
+
+  // 5. Non-Destructive Firestore Persistence (Breaking: 12h, Magazine: 7d)
   const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
   const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
   const now = Date.now();
+  const freshIds = new Set(curatedStories.map((s) => s.id));
 
-  console.log("Applying Retention Policy (Breaking: 12h, Magazine: 7d)...");
-
+  console.log("Applying retention policy to Firestore (breaking > 12h deleted, story > 7d deleted)...");
   const existingDocs = await getDocs(collection(db, "stories"));
   let purgedCount = 0;
 
   for (const docSnap of existingDocs.docs) {
+    if (freshIds.has(docSnap.id)) continue;
     const data = docSnap.data();
     const createdMs = data.createdAt?.toMillis?.() || 0;
     const age = now - createdMs;
 
-    // Purge breaking news after 12 hours
-    if (data.storyType === "breaking" && age > TWELVE_HOURS_MS) {
-      await deleteDoc(docSnap.ref);
-      purgedCount++;
-    } else if (data.storyType === "story" && age > SEVEN_DAYS_MS) {
+    const isLegacyOrStaleVersion =
+      docSnap.id.startsWith("story-") || data.schemaVersion !== 3;
+    const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
+    const expiredStory = data.storyType === "story" && age > SEVEN_DAYS_MS;
+
+    // Clean out pre-v2.2 docs, expired breaking news (>12h), and expired stories (>7d)
+    if (isLegacyOrStaleVersion || expiredBreaking || expiredStory) {
       await deleteDoc(docSnap.ref);
       purgedCount++;
     }
   }
+  console.log(`Purged ${purgedCount} expired/legacy docs.`);
 
-  // Clear stale items for a fresh synchronized feed
-  for (const docSnap of existingDocs.docs) {
-    await deleteDoc(docSnap.ref);
-  }
-
-  // Save new strictly validated stories
-  for (let i = 0; i < clusteredStories.length; i++) {
-    const story = clusteredStories[i];
+  for (let i = 0; i < curatedStories.length; i++) {
+    const story = curatedStories[i];
+    const { pubDateTimestamp, ...firestorePayload } = story;
+    void pubDateTimestamp;
     const storyRef = doc(db, "stories", story.id);
     await setDoc(storyRef, {
-      ...story,
+      ...firestorePayload,
+      schemaVersion: 3,
       createdAt: Timestamp.fromMillis(now - i * 60000),
     });
-    console.log(`✓ Saved [${story.categoryLabel}] [${story.competitionBadge}] [${story.storyType}] "${story.headline.slice(0, 35)}..." (${story.articles.length} sources)`);
+    console.log(
+      `✓ Saved [${story.categoryLabel}] [${story.competitionBadge}] [${story.storyType}] "${story.headline.slice(
+        0,
+        46
+      )}..." (${story.articles.length} sources, ${story.wordCount}w)`
+    );
   }
 
   console.log("=== Synchronization complete! ===");
   process.exit(0);
 }
 
-run().catch(err => {
+run().catch((err) => {
   console.error("Fatal pipeline error:", err);
   process.exit(1);
 });
