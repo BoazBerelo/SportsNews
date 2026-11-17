@@ -6,13 +6,30 @@ import { CategoryBar } from "@/components/CategoryBar";
 import { StoryCard } from "@/components/StoryCard";
 import { StoryDetailModal } from "@/components/StoryDetailModal";
 import { BottomNav } from "@/components/BottomNav";
-import { MOCK_STORIES } from "@/data/mockStories";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
 import { subscribeToStories, getStoriesFromFirestore } from "@/lib/firestoreService";
 import { Filter, Bookmark } from "lucide-react";
 
+const STORIES_CACHE_KEY = "sportpulse_cached_stories_v5";
+const MAX_STORY_AGE_MS = 72 * 3600 * 1000;
+
+function isFreshRealStory(story: Story): boolean {
+  if (!story || !story.id || story.id.startsWith("story-")) return false;
+  if (
+    typeof story.pubDateTimestamp === "number" &&
+    Date.now() - story.pubDateTimestamp > MAX_STORY_AGE_MS
+  ) {
+    return false;
+  }
+  if (story.updatedAt && /לפני ([4-9]|\d{2,}) ימים/.test(story.updatedAt)) {
+    return false;
+  }
+  return true;
+}
+
 export default function Home() {
-  const [stories, setStories] = useState<Story[]>(MOCK_STORIES);
+  const [stories, setStories] = useState<Story[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState<SportCategory>("all");
   const [currentBottomTab, setCurrentBottomTab] = useState<"feed" | "breaking" | "stories" | "saved">("feed");
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -21,7 +38,7 @@ export default function Home() {
   const [activeModalArticle, setActiveModalArticle] = useState<SourceArticle | null>(null);
   const [savedStoryIds, setSavedStoryIds] = useState<string[]>([]);
 
-  // Load saved story IDs from localStorage on mount
+  // Load saved story IDs and fresh cached stories from localStorage on mount
   useEffect(() => {
     try {
       const raw = localStorage.getItem("sportpulse_saved_stories");
@@ -29,6 +46,22 @@ export default function Home() {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           setSavedStoryIds(parsed);
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+
+    try {
+      const cachedRaw = localStorage.getItem(STORIES_CACHE_KEY);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw);
+        if (Array.isArray(parsed)) {
+          const freshCached = parsed.filter(isFreshRealStory);
+          if (freshCached.length > 0) {
+            setStories(freshCached);
+            setIsLoading(false);
+          }
         }
       }
     } catch {
@@ -53,9 +86,16 @@ export default function Home() {
   // Subscribe to real-time Firestore updates
   useEffect(() => {
     const unsubscribe = subscribeToStories((firestoreStories) => {
-      if (firestoreStories && firestoreStories.length > 0) {
-        setStories(firestoreStories);
+      const fresh = (firestoreStories || []).filter(isFreshRealStory);
+      if (fresh.length > 0) {
+        setStories(fresh);
+        try {
+          localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
+        } catch {
+          // Ignore storage write errors
+        }
       }
+      setIsLoading(false);
     });
 
     return () => {
@@ -70,13 +110,20 @@ export default function Home() {
     setIsRefreshing(true);
     try {
       const latestStories = await getStoriesFromFirestore();
-      if (latestStories && latestStories.length > 0) {
-        setStories(latestStories);
+      const fresh = (latestStories || []).filter(isFreshRealStory);
+      if (fresh.length > 0) {
+        setStories(fresh);
         setLastUpdatedText("עודכן עכשיו מסונכרן");
+        try {
+          localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
+        } catch {
+          // Ignore storage write errors
+        }
       }
     } catch (err) {
       console.error("Refresh error:", err);
     } finally {
+      setIsLoading(false);
       setTimeout(() => {
         setIsRefreshing(false);
       }, 500);
@@ -154,7 +201,27 @@ export default function Home() {
 
       {/* Story Feed */}
       <div className="px-4 mt-2">
-        {filteredStories.length > 0 ? (
+        {isLoading && stories.length === 0 ? (
+          <div className="space-y-4">
+            {[0, 1, 2].map((idx) => (
+              <div
+                key={idx}
+                className="rounded-2xl bg-[#161a22] border border-[#212734] overflow-hidden animate-pulse"
+              >
+                <div className="h-44 bg-[#1d222d]" />
+                <div className="p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="h-5 w-24 rounded-full bg-[#242a38]" />
+                    <div className="h-4 w-16 rounded bg-[#242a38]" />
+                  </div>
+                  <div className="h-5 w-4/5 rounded bg-[#242a38]" />
+                  <div className="h-4 w-full rounded bg-[#1d222d]" />
+                  <div className="h-4 w-2/3 rounded bg-[#1d222d]" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : filteredStories.length > 0 ? (
           filteredStories.map((story) => (
             <StoryCard
               key={story.id}

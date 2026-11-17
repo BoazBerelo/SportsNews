@@ -146,7 +146,7 @@ const RSS_FEEDS = [
     sourceLang: "en",
     isInternational: true,
     feedHint: "football",
-    url: "https://www.skysports.com/rss/12040",
+    url: "https://www.skysports.com/rss/11095",
     limit: 8,
   },
   {
@@ -197,9 +197,50 @@ const PROMO_OR_NOISE_PATTERNS = [
   "former bbc radio presenter",
 ];
 
+const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+
+const NON_SPORTS_URL_SEGMENTS = [
+  "/tv-and-radio/",
+  "/culture/",
+  "/film/",
+  "/music/",
+  "/books/",
+  "/stage/",
+  "/lifeandstyle/",
+  "/fashion/",
+  "/artanddesign/",
+  "/politics/",
+  "/money/",
+];
+
+const NON_FOOTBALL_TERMS = [
+  "star trek",
+  "patrick stewart",
+  "marina sirtis",
+  "william shatner",
+  "eastenders",
+  "cricket",
+  "second odi",
+  "test match",
+  "innings",
+  "wicket",
+  "rugby league",
+  "lpga",
+  "pga tour",
+  "lindy duncan",
+];
+
 function isPromotionalOrNoise(text = "") {
   const lower = text.toLowerCase();
   return PROMO_OR_NOISE_PATTERNS.some((term) => lower.includes(term));
+}
+
+function isOffTopicOrEntertainment(url = "", text = "") {
+  const lowerUrl = String(url).toLowerCase();
+  if (NON_SPORTS_URL_SEGMENTS.some((seg) => lowerUrl.includes(seg))) return true;
+  const lowerText = String(text).toLowerCase();
+  return NON_FOOTBALL_TERMS.some((term) => lowerText.includes(term));
 }
 
 function canonicalizeUrl(rawUrl) {
@@ -1258,6 +1299,9 @@ const STOPWORDS = new Set([
   "talking", "points", "premier", "league", "nations", "world", "cup", "football",
   "soccer", "match", "manager", "coach", "player", "win", "loss", "draw", "against",
   "over", "under", "weekend", "things", "look", "out", "live", "roundup",
+  "star", "stars", "former", "player", "players", "club", "team", "game", "games",
+  "deal", "transfer", "season", "first", "time", "back", "make", "makes", "made",
+  "explain", "explains", "boss", "chief", "women", "men", "manage", "managing",
 ]);
 
 function normalizeToken(token) {
@@ -1299,8 +1343,11 @@ function tokenizeRoots(text = "") {
 }
 
 function extractCanonicalFeatures(article) {
-  // Inspect headline + first 100 chars of excerpt ONLY so passing rival mentions don't pollute concepts
-  const focusText = `${article.headline} ${(article.excerpt || "").slice(0, 100)}`.toLowerCase();
+  // Match concepts strictly on headline (+ short excerpt for Hebrew) so passing rival mentions don't pollute English clusters
+  const focusText =
+    article.sourceLang === "he"
+      ? `${article.headline} ${(article.excerpt || "").slice(0, 60)}`.toLowerCase()
+      : (article.headline || "").toLowerCase();
   const isNba = article.category === "nba";
   const concepts = new Set();
   const teamConcepts = [];
@@ -1352,8 +1399,23 @@ function areCategoriesCompatible(catA, catB) {
   return footballCats.has(catA) && footballCats.has(catB);
 }
 
+function isWomenHeadline(headline = "") {
+  return /\b(women|wsl)\b|נשים/i.test(headline);
+}
+
 function shouldMergeArticles(anchor, candidate) {
   if (!areCategoriesCompatible(anchor.category, candidate.category)) return false;
+
+  if (
+    Math.abs((anchor.pubDateTimestamp || Date.now()) - (candidate.pubDateTimestamp || Date.now())) >
+    36 * 3600 * 1000
+  ) {
+    return false;
+  }
+
+  if (isWomenHeadline(anchor.headline) !== isWomenHeadline(candidate.headline)) {
+    return false;
+  }
 
   const fA = anchor.features;
   const fB = candidate.features;
@@ -1363,20 +1425,18 @@ function shouldMergeArticles(anchor, candidate) {
     return true;
   }
 
-  const sharedConcepts = countIntersection(fA.concepts, fB.concepts);
-  if (sharedConcepts >= 2) return true;
-
   const sharedPersons = fA.personConcepts.filter((p) => fB.personConcepts.includes(p));
-  if (sharedPersons.length >= 1) return true;
-
   const sharedHeadlineRoots = countIntersection(fA.headlineRoots, fB.headlineRoots);
   const sharedTeams = fA.teamConcepts.filter((t) => fB.teamConcepts.includes(t));
 
-  if (sharedTeams.length >= 1 && sharedHeadlineRoots >= 1) return true;
+  if (sharedTeams.length >= 2 && sharedHeadlineRoots >= 1) return true;
+  if (sharedPersons.length >= 1 && (sharedTeams.length >= 1 || sharedHeadlineRoots >= 1)) {
+    return true;
+  }
 
   const unionSize = fA.headlineRoots.size + fB.headlineRoots.size - sharedHeadlineRoots;
   const jaccard = unionSize > 0 ? sharedHeadlineRoots / unionSize : 0;
-  if (sharedHeadlineRoots >= 2 && jaccard >= 0.3) return true;
+  if (sharedHeadlineRoots >= 2 && jaccard >= 0.25) return true;
 
   return false;
 }
@@ -1524,15 +1584,23 @@ ${JSON.stringify(englishTargets)}`;
       const items = parsed?.translations;
       if (!Array.isArray(items)) continue;
 
+      const sanitizeCjk = (str = "") =>
+        String(str)
+          .replace(/[\u3000-\u9fff\uff00-\uffef]+/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+
       let applied = 0;
       for (const tr of items) {
         const target = curatedStories[tr.idx];
         if (!target) continue;
-        if (tr.headlineHe && /[\u0590-\u05ff]/.test(tr.headlineHe)) {
-          target.headline = tr.headlineHe.trim();
+        const cleanHeadline = sanitizeCjk(tr.headlineHe || "");
+        const cleanSummary = sanitizeCjk(tr.summaryHe || "");
+        if (cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
+          target.headline = cleanHeadline;
         }
-        if (tr.summaryHe && /[\u0590-\u05ff]/.test(tr.summaryHe)) {
-          target.summary = tr.summaryHe.trim();
+        if (cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
+          target.summary = cleanSummary;
         }
         applied++;
       }
@@ -1666,7 +1734,19 @@ async function run() {
 
         if (!headline || headline.length < 8 || !originalUrl) continue;
         if (seenUrls.has(originalUrl)) continue;
-        if (isPromotionalOrNoise(headline) || isPromotionalOrNoise(excerpt)) continue;
+
+        const dateStr = item.pubDate || item.published || item.updated;
+        const rawTs = dateStr ? new Date(dateStr).getTime() : Date.now();
+        const validTs = Number.isFinite(rawTs) ? rawTs : Date.now();
+        if (dateStr && Date.now() - validTs > MAX_STORY_AGE_MS) continue;
+
+        if (
+          isPromotionalOrNoise(headline) ||
+          isPromotionalOrNoise(excerpt) ||
+          isOffTopicOrEntertainment(originalUrl, `${headline} ${excerpt}`)
+        ) {
+          continue;
+        }
 
         seenUrls.add(originalUrl);
 
@@ -1678,10 +1758,6 @@ async function run() {
         } else if (item["media:thumbnail"]?.["@_url"]) {
           imageUrl = item["media:thumbnail"]["@_url"];
         }
-
-        const dateStr = item.pubDate || item.published || item.updated;
-        const rawTs = dateStr ? new Date(dateStr).getTime() : Date.now();
-        const validTs = Number.isFinite(rawTs) ? rawTs : Date.now();
 
         rawArticles.push({
           sourceId: feed.sourceId,
@@ -1739,12 +1815,16 @@ async function run() {
         if (!art.imageUrl && details.imageUrl) art.imageUrl = details.imageUrl;
         if (!art.author && details.author) art.author = details.author;
 
-        // Filter out non-Spurs stray items from BBC Spurs feed or video-only BBC interview clips
-        const lowerFull = `${art.headline} ${art.excerpt} ${art.contentParagraphs.join(" ")}`.toLowerCase();
+        // Reject entertainment / non-football items and stray non-Spurs RSS items
+        const headAndExcerptLower = `${art.headline} ${art.excerpt}`.toLowerCase();
+        if (isOffTopicOrEntertainment(art.originalUrl, headAndExcerptLower)) {
+          art.skipReason = "off-topic / entertainment / non-football";
+          return;
+        }
         if (
           art.feedHint === "tottenham" &&
-          !hasAny(lowerFull, TOTTENHAM_TERMS) &&
-          !lowerFull.includes("spurs")
+          !hasAny(headAndExcerptLower, TOTTENHAM_TERMS) &&
+          !headAndExcerptLower.includes("spurs")
         ) {
           art.skipReason = "non-spurs stray item in Spurs feed";
           return;
@@ -1764,6 +1844,13 @@ async function run() {
           art.wordCount,
           art.sourceLang
         );
+        if (
+          art.storyType === "breaking" &&
+          Date.now() - art.pubDateTimestamp > TWELVE_HOURS_MS
+        ) {
+          art.skipReason = "expired breaking news (>12h)";
+          return;
+        }
         art.features = extractCanonicalFeatures(art);
       })
     );
@@ -1824,29 +1911,27 @@ async function run() {
     }, magazine stories: ${curatedStories.filter((s) => s.storyType === "story").length}).`
   );
 
-  // 5. Non-Destructive Firestore Persistence (Breaking: 12h, Magazine: 7d)
-  const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
-  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+  // 5. Non-Destructive Firestore Persistence (Breaking: 12h, Stories: 3d max)
   const now = Date.now();
   const freshIds = new Set(curatedStories.map((s) => s.id));
 
-  console.log("Applying retention policy to Firestore (breaking > 12h deleted, story > 7d deleted)...");
+  console.log("Applying retention policy to Firestore (breaking > 12h deleted, story > 3d deleted)...");
   const existingDocs = await getDocs(collection(db, "stories"));
   let purgedCount = 0;
 
   for (const docSnap of existingDocs.docs) {
     if (freshIds.has(docSnap.id)) continue;
     const data = docSnap.data();
-    const createdMs = data.createdAt?.toMillis?.() || 0;
-    const age = now - createdMs;
+    const publishedMs = data.pubDateTimestamp || data.createdAt?.toMillis?.() || 0;
+    const age = now - publishedMs;
 
     const isLegacyOrStaleVersion =
-      docSnap.id.startsWith("story-") || data.schemaVersion !== 4;
+      docSnap.id.startsWith("story-") || data.schemaVersion !== 5;
     const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
-    const expiredStory = data.storyType === "story" && age > SEVEN_DAYS_MS;
+    const expiredTooOld = age > MAX_STORY_AGE_MS;
 
-    // Clean out pre-v2.3 docs, expired breaking news (>12h), and expired stories (>7d)
-    if (isLegacyOrStaleVersion || expiredBreaking || expiredStory) {
+    // Clean out pre-v5 docs, expired breaking news (>12h), and stories older than 3 days
+    if (isLegacyOrStaleVersion || expiredBreaking || expiredTooOld) {
       await deleteDoc(docSnap.ref);
       purgedCount++;
     }
@@ -1855,12 +1940,10 @@ async function run() {
 
   for (let i = 0; i < curatedStories.length; i++) {
     const story = curatedStories[i];
-    const { pubDateTimestamp, ...firestorePayload } = story;
-    void pubDateTimestamp;
     const storyRef = doc(db, "stories", story.id);
     await setDoc(storyRef, {
-      ...firestorePayload,
-      schemaVersion: 4,
+      ...story,
+      schemaVersion: 5,
       createdAt: Timestamp.fromMillis(now - i * 60000),
     });
     console.log(

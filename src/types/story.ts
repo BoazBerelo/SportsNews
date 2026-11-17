@@ -49,6 +49,7 @@ export interface Story {
   competitionBadge?: string;
   storyType: StoryType;
   updatedAt: string;
+  pubDateTimestamp?: number;
   readingTimeMinutes?: number;
   wordCount?: number;
   isHero?: boolean;

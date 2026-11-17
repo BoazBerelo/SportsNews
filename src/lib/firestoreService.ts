@@ -1,22 +1,57 @@
 import {
   collection,
-  doc,
   getDocs,
-  setDoc,
   query,
   orderBy,
   onSnapshot,
-  Timestamp,
+  QuerySnapshot,
+  DocumentData,
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { Story } from "@/types/story";
-import { MOCK_STORIES } from "@/data/mockStories";
 
 const STORIES_COLLECTION = "stories";
+const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+
+function mapSnapshotToFreshStories(snapshot: QuerySnapshot<DocumentData>): Story[] {
+  const now = Date.now();
+  const stories: Story[] = [];
+
+  snapshot.forEach((docSnap) => {
+    if (docSnap.id.startsWith("story-")) return;
+    const data = docSnap.data();
+
+    if (
+      typeof data.pubDateTimestamp === "number" &&
+      now - data.pubDateTimestamp > MAX_STORY_AGE_MS
+    ) {
+      return;
+    }
+
+    stories.push({
+      id: docSnap.id,
+      headline: data.headline,
+      summary: data.summary,
+      imageUrl: data.imageUrl,
+      imageCaption: data.imageCaption,
+      category: data.category,
+      categoryLabel: data.categoryLabel,
+      competitionBadge: data.competitionBadge,
+      storyType: data.storyType,
+      updatedAt: data.updatedAt,
+      pubDateTimestamp: data.pubDateTimestamp,
+      readingTimeMinutes: data.readingTimeMinutes,
+      wordCount: data.wordCount,
+      isHero: data.isHero,
+      articles: data.articles || [],
+    });
+  });
+
+  return stories;
+}
 
 /**
- * Fetch all stories from Firestore.
- * If empty, seeds with initial stories.
+ * Fetch fresh stories from Firestore.
  */
 export async function getStoriesFromFirestore(): Promise<Story[]> {
   try {
@@ -25,40 +60,18 @@ export async function getStoriesFromFirestore(): Promise<Story[]> {
     const snapshot = await getDocs(q);
 
     if (snapshot.empty) {
-      console.log("Firestore stories collection is empty. Seeding initial stories...");
-      await seedInitialStories();
-      return MOCK_STORIES;
+      return [];
     }
 
-    const stories: Story[] = [];
-    snapshot.forEach((docSnap) => {
-      const data = docSnap.data();
-      stories.push({
-        id: docSnap.id,
-        headline: data.headline,
-        summary: data.summary,
-        imageUrl: data.imageUrl,
-        imageCaption: data.imageCaption,
-        category: data.category,
-        categoryLabel: data.categoryLabel,
-        competitionBadge: data.competitionBadge,
-        storyType: data.storyType,
-        updatedAt: data.updatedAt,
-        readingTimeMinutes: data.readingTimeMinutes,
-        isHero: data.isHero,
-        articles: data.articles || [],
-      });
-    });
-
-    return stories;
+    return mapSnapshotToFreshStories(snapshot);
   } catch (error) {
     console.error("Error fetching stories from Firestore:", error);
-    return MOCK_STORIES;
+    return [];
   }
 }
 
 /**
- * Real-time listener for stories from Firestore
+ * Real-time listener for fresh stories from Firestore
  */
 export function subscribeToStories(callback: (stories: Story[]) => void) {
   try {
@@ -69,62 +82,17 @@ export function subscribeToStories(callback: (stories: Story[]) => void) {
       q,
       (snapshot) => {
         if (snapshot.empty) {
-          callback(MOCK_STORIES);
+          callback([]);
           return;
         }
-
-        const stories: Story[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data();
-          stories.push({
-            id: docSnap.id,
-            headline: data.headline,
-            summary: data.summary,
-            imageUrl: data.imageUrl,
-            imageCaption: data.imageCaption,
-            category: data.category,
-            categoryLabel: data.categoryLabel,
-            competitionBadge: data.competitionBadge,
-            storyType: data.storyType,
-            updatedAt: data.updatedAt,
-            readingTimeMinutes: data.readingTimeMinutes,
-            isHero: data.isHero,
-            articles: data.articles || [],
-          });
-        });
-        callback(stories);
+        callback(mapSnapshotToFreshStories(snapshot));
       },
       (error) => {
         console.error("Firestore listener error:", error);
-        callback(MOCK_STORIES);
       }
     );
   } catch (err) {
     console.error("Failed to initialize Firestore listener:", err);
-    callback(MOCK_STORIES);
     return () => {};
-  }
-}
-
-/**
- * Seed initial stories to Firestore
- */
-export async function seedInitialStories(): Promise<void> {
-  try {
-    for (let i = 0; i < MOCK_STORIES.length; i++) {
-      const story = MOCK_STORIES[i];
-      const storyRef = doc(db, STORIES_COLLECTION, story.id);
-      await setDoc(
-        storyRef,
-        {
-          ...story,
-          createdAt: Timestamp.fromMillis(Date.now() - i * 3600000), // Stagger timestamps
-        },
-        { merge: true }
-      );
-    }
-    console.log("Successfully seeded initial stories to Firestore!");
-  } catch (error) {
-    console.error("Error seeding stories to Firestore:", error);
   }
 }
