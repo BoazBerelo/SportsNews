@@ -7,12 +7,11 @@ import { Readability } from "@mozilla/readability";
 import * as cheerio from "cheerio";
 import { initializeApp } from "firebase/app";
 import {
-  getFirestore,
+  initializeFirestore,
   collection,
   getDocs,
   doc,
-  setDoc,
-  deleteDoc,
+  writeBatch,
   Timestamp,
 } from "firebase/firestore";
 
@@ -41,13 +40,12 @@ const firebaseConfig = {
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = [
   "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
   "gemini-flash-lite-latest",
   "gemini-3.5-flash",
-  "gemini-3.6-flash",
 ];
 
 const app = initializeApp(firebaseConfig);
-const db = getFirestore(app);
 const parser = new XMLParser({ ignoreAttributes: false, textNodeName: "#text" });
 
 const RSS_USER_AGENT = "Mozilla/5.0";
@@ -810,7 +808,11 @@ function classifyCategoryAndBadge(article) {
   const bodySample = (article.contentParagraphs || []).slice(0, 2).join(" ").toLowerCase();
   const text = `${headAndExcerpt} ${bodySample}`;
 
-  const isNbaContext = article.feedHint === "nba" || hasAny(text, NBA_TERMS);
+  const isNbaContext =
+    article.feedHint === "nba" ||
+    (article.feedHint !== "football" &&
+      article.feedHint !== "tottenham" &&
+      NBA_TERMS.some((term) => matchesConceptTerm(text, term)));
 
   // 1. Tottenham Hotspur (strictly headline/excerpt for non-Spurs feeds so Chelsea/Barca rumors stay accurate)
   const spursInHeadOrExcerpt =
@@ -1251,6 +1253,27 @@ const BILINGUAL_CONCEPTS = [
   { id: "TEAM_WARRIORS", type: "team", terms: ["גולדן סטייט", "warriors"] },
   { id: "TEAM_CELTICS", type: "team", terms: ["סלטיקס", "celtics"] },
 
+  { id: "TEAM_NETS", type: "team", terms: ["brooklyn nets", "nets", "ברוקלין", "נטס"] },
+  { id: "TEAM_BULLS", type: "team", terms: ["bulls", "שיקגו בולס"] },
+  { id: "TEAM_SAN_ANTONIO", type: "team", terms: ["san antonio", "סן אנטוניו"] },
+  { id: "TEAM_TIMBERWOLVES", type: "team", terms: ["timberwolves", "wolves", "מינסוטה"] },
+  { id: "TEAM_SIXERS", type: "team", terms: ["76ers", "sixers", "פילדלפיה", "סיקסרס"] },
+  { id: "TEAM_NUGGETS", type: "team", terms: ["nuggets", "דנבר", "נאגטס"] },
+  { id: "TEAM_SUNS", type: "team", terms: ["suns", "פיניקס", "סאנס"] },
+  { id: "TEAM_BUCKS", type: "team", terms: ["bucks", "מילווקי", "באקס"] },
+  { id: "TEAM_KNICKS", type: "team", terms: ["knicks", "ניקס"] },
+  { id: "TEAM_MAVERICKS", type: "team", terms: ["mavericks", "mavs", "דאלאס", "מאבריקס"] },
+  { id: "TEAM_THUNDER", type: "team", terms: ["thunder", "אוקלהומה", "ת'אנדר"] },
+  { id: "TEAM_CAVALIERS", type: "team", terms: ["cavaliers", "cavs", "קליבלנד", "קאבלירס"] },
+  { id: "TEAM_HEAT", type: "team", terms: ["miami heat", "מיאמי היט"] },
+  { id: "TEAM_GRIZZLIES", type: "team", terms: ["grizzlies", "ממפיס", "גריזליס"] },
+  { id: "TEAM_GERMANY", type: "team", terms: ["germany", "נבחרת גרמניה", "גרמניה"] },
+  { id: "TEAM_NETHERLANDS", type: "team", terms: ["netherlands", "holland", "נבחרת הולנד", "הולנד"] },
+  { id: "TEAM_FRANCE", type: "team", terms: ["france", "נבחרת צרפת", "צרפת"] },
+  { id: "TEAM_SCOTLAND", type: "team", terms: ["scotland", "נבחרת סקוטלנד", "סקוטלנד"] },
+  { id: "TEAM_SWITZERLAND", type: "team", terms: ["switzerland", "נבחרת שוויץ", "שוויץ"] },
+  { id: "TEAM_USMNT", type: "team", terms: ["usmnt", "נבחרת ארה\"ב", "ארצות הברית"] },
+
   // Specific People
   { id: "PERSON_BEN_SHIMON", type: "person", terms: ["רן בן שמעון", "בן שמעון", "ben shimon"] },
   { id: "PERSON_GLOUKH", type: "person", terms: ["גלוך", "gloukh"] },
@@ -1258,24 +1281,56 @@ const BILINGUAL_CONCEPTS = [
   { id: "PERSON_BACHAR", type: "person", terms: ["ברק בכר", "בכר"] },
   { id: "PERSON_KATASH", type: "person", terms: ["עודד קטש", "קטש", "kattash"] },
   { id: "PERSON_ITOUDIS", type: "person", terms: ["איטודיס", "itoudis"] },
-  { id: "PERSON_POCHETTINO", type: "person", terms: ["פוצ'טינו", "pochettino"] },
+  { id: "PERSON_POCHETTINO", type: "person", terms: ["פוצ'טינו", "פוצ'", "pochettino", "poch"] },
   { id: "PERSON_POSTECOGLOU", type: "person", terms: ["פוסטקוגלו", "postecoglou"] },
   { id: "PERSON_TUDOR", type: "person", terms: ["איגור טודור", "tudor"] },
   { id: "PERSON_DE_LA_FUENTE", type: "person", terms: ["דה לה פואנטה", "de la fuente"] },
   { id: "PERSON_TUCHEL", type: "person", terms: ["טוכל", "tuchel"] },
   { id: "PERSON_KANE", type: "person", terms: ["הארי קיין", "harry kane"] },
   { id: "PERSON_MARESCA", type: "person", terms: ["מרסקה", "maresca"] },
-  { id: "PERSON_GUARDIOLA", type: "person", terms: ["גווארדיולה", "guardiola"] },
+  { id: "PERSON_GUARDIOLA", type: "person", terms: ["גווארדיולה", "פפ", "guardiola", "pep"] },
   { id: "PERSON_SALAH", type: "person", terms: ["מו סאלח", "סאלח", "salah"] },
   { id: "PERSON_YAMAL", type: "person", terms: ["יאמאל", "yamal"] },
   { id: "PERSON_RONALDO", type: "person", terms: ["רונאלדו", "ronaldo"] },
   { id: "PERSON_RONALDINHO", type: "person", terms: ["רונאלדיניו", "ronaldinho"] },
+  { id: "PERSON_WIRTZ", type: "person", terms: ["wirtz", "וירץ", "וויריץ'"] },
+  { id: "PERSON_POCOGNOLI", type: "person", terms: ["pocognoli", "פוקוניולי"] },
+  { id: "PERSON_RICE", type: "person", terms: ["declan rice", "rice", "דקלן רייס"] },
+  { id: "PERSON_KLOPP", type: "person", terms: ["klopp", "קלופ"] },
+  // Tottenham Squad & Academy
+  { id: "PERSON_WILLIAMS_BARNETT", type: "person", terms: ["williams-barnett", "williams barnett", "ווילאמס-בארנט", "וויליאמס בארנט", "וויליאמס-בארנט"] },
+  { id: "PERSON_BERGVALL", type: "person", terms: ["bergvall", "ברגוואל"] },
+  { id: "PERSON_ARCHIE_GRAY", type: "person", terms: ["archie gray", "ארצ'י גריי"] },
+  { id: "PERSON_MIKEY_MOORE", type: "person", terms: ["mikey moore", "מייקי מור"] },
+  { id: "PERSON_SOLANKE", type: "person", terms: ["solanke", "סולאנקה"] },
+  { id: "PERSON_SON", type: "person", terms: ["son heung-min", "heung-min son", "יונג מין סון"] },
+  { id: "PERSON_MADDISON", type: "person", terms: ["maddison", "מדיסון"] },
+  { id: "PERSON_KULUSEVSKI", type: "person", terms: ["kulusevski", "קולוסבסקי"] },
+  { id: "PERSON_PORRO", type: "person", terms: ["pedro porro", "porro", "פדרו פורו"] },
+  { id: "PERSON_ROMERO", type: "person", terms: ["cristian romero", "romero", "רומרו"] },
+  { id: "PERSON_VAN_DE_VEN", type: "person", terms: ["van de ven", "ואן דה ון"] },
+  { id: "PERSON_VICARIO", type: "person", terms: ["vicario", "ויקאריו"] },
+  { id: "PERSON_RICHARLISON", type: "person", terms: ["richarlison", "רישארליסון"] },
+  { id: "PERSON_BENTANCUR", type: "person", terms: ["bentancur", "בנטנקור"] },
+  { id: "PERSON_LANGE", type: "person", terms: ["johan lange", "lange"] },
+  { id: "PERSON_FRANK", type: "person", terms: ["thomas frank", "תומאס פרנק"] },
+  // NBA Stars
+  { id: "PERSON_WEMBANYAMA", type: "person", terms: ["wembanyama", "wemby", "וומבניאמה", "וומבי"] },
   { id: "PERSON_AVDIJA", type: "person", terms: ["דני אבדיה", "אבדיה", "avdija"] },
   { id: "PERSON_DONCIC", type: "person", terms: ["דונצ'יץ'", "דונציץ", "doncic"] },
   { id: "PERSON_CURRY", type: "person", terms: ["סטף קרי", "סטפן קרי", "stephen curry"] },
   { id: "PERSON_LEBRON", type: "person", terms: ["לברון ג'יימס", "לברון", "lebron"] },
   { id: "PERSON_JOKIC", type: "person", terms: ["יוקיץ'", "jokic"] },
   { id: "PERSON_GIANNIS", type: "person", terms: ["יאניס", "giannis"] },
+  { id: "PERSON_EMBIID", type: "person", terms: ["embiid", "אמביד"] },
+  { id: "PERSON_EDWARDS", type: "person", terms: ["anthony edwards", "edwards", "אנתוני אדוורדס", "אדוורדס"] },
+  { id: "PERSON_TATUM", type: "person", terms: ["tatum", "טייטום"] },
+  { id: "PERSON_JAYLEN_BROWN", type: "person", terms: ["jaylen brown", "ג'יילן בראון"] },
+  { id: "PERSON_MORANT", type: "person", terms: ["morant", "מוראנט"] },
+  { id: "PERSON_SHAI", type: "person", terms: ["gilgeous-alexander", "shai", "שיי גילג'ס", "אלכסנדר"] },
+  { id: "PERSON_BRUNSON", type: "person", terms: ["brunson", "בראנסון"] },
+  { id: "PERSON_DURANT", type: "person", terms: ["durant", "דוראנט"] },
+  { id: "PERSON_AD", type: "person", terms: ["anthony davis", "אנתוני דייויס"] },
 ];
 
 const STOPWORDS = new Set([
@@ -1304,9 +1359,32 @@ const STOPWORDS = new Set([
   "explain", "explains", "boss", "chief", "women", "men", "manage", "managing",
 ]);
 
+const PROPER_NOUN_IGNORE = new Set([
+  ...STOPWORDS,
+  "united", "city", "real", "madrid", "hotspur", "crystal", "palace", "aston",
+  "villa", "leeds", "everton", "liverpool", "manchester", "london", "north",
+  "west", "east", "south", "golden", "state", "san", "antonio", "los",
+  "angeles", "new", "york", "miami", "heat", "brooklyn", "memphis", "minnesota",
+  "philadelphia", "denver", "phoenix", "milwaukee", "dallas", "oklahoma",
+  "cleveland", "chicago", "boston", "portland", "atlanta", "indiana", "orlando",
+  "toronto", "utah", "detroit", "houston", "charlotte", "sacramento",
+  "england", "spain", "france", "germany", "portugal", "scotland", "switzerland",
+  "netherlands", "holland", "brazil", "japan", "italy", "israel", "romania",
+  "european", "british", "english", "spanish", "french", "german", "scottish",
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "january", "february", "march", "april", "may", "june", "july", "august",
+  "september", "october", "november", "december", "champions", "europa",
+  "conference", "super", "academy", "wonderkid", "teen", "teenage", "young",
+  "future", "contract", "injury", "return", "inside", "meet", "reveal",
+  "reveals", "agree", "agrees", "agreed", "amid", "despite", "following",
+  "three", "four", "five", "seven", "eight", "nine", "ten", "best", "top", "big",
+]);
+
 function normalizeToken(token) {
   let t = token
     .toLowerCase()
+    .replace(/['’]s$/i, "")
+    .replace(/s['’]$/i, "s")
     .replace(/["'״׳.,:;!?()[\]{}–—\-/\\]/g, "")
     .trim();
   if (!t || t.length < 3) return "";
@@ -1338,8 +1416,51 @@ function tokenizeRoots(text = "") {
   for (const w of String(text).split(/\s+/)) {
     const norm = normalizeToken(w);
     if (norm) roots.add(norm);
+    if (/[-–—]/.test(w)) {
+      for (const part of w.split(/[-–—]+/)) {
+        const partNorm = normalizeToken(part);
+        if (partNorm) roots.add(partNorm);
+      }
+    }
   }
   return roots;
+}
+
+function extractProperNouns(headline = "") {
+  const nouns = new Set();
+  if (!headline) return nouns;
+  const rawTokens = String(headline).split(/\s+/);
+  for (const raw of rawTokens) {
+    const cleaned = raw
+      .replace(/^["'“‘(\[]+|["'”’.,:;!?)\]]+$/g, "")
+      .replace(/['’]s$/i, "")
+      .replace(/s['’]$/i, "s");
+    if (!cleaned || cleaned.length < 4) continue;
+    // Match capitalized words or hyphenated capitalized surnames (e.g. Williams-Barnett)
+    if (!/^[A-Z][a-zA-Z]{2,}(?:-[A-Z][a-zA-Z]{2,})*$/.test(cleaned)) continue;
+    // Skip all-caps short acronyms (NBA, VAR, UEFA, USMNT)
+    if (cleaned === cleaned.toUpperCase()) continue;
+
+    const lower = cleaned.toLowerCase();
+    if (PROPER_NOUN_IGNORE.has(lower)) continue;
+    nouns.add(lower);
+    if (lower.includes("-")) {
+      for (const part of lower.split("-")) {
+        if (part.length >= 4 && !PROPER_NOUN_IGNORE.has(part)) {
+          nouns.add(part);
+        }
+      }
+    }
+  }
+  return nouns;
+}
+
+function matchesConceptTerm(text, term) {
+  if (!/[\u0590-\u05ff]/.test(term) && /^[a-z0-9\s'-]+$/i.test(term) && term.length <= 5) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${escaped}\\b`, "i").test(text);
+  }
+  return text.includes(term);
 }
 
 function extractCanonicalFeatures(article) {
@@ -1358,7 +1479,7 @@ function extractCanonicalFeatures(article) {
     if (
       entry.terms.some((term) => {
         if (term === "spurs" && focusText.includes("san antonio")) return false;
-        return focusText.includes(term);
+        return matchesConceptTerm(focusText, term);
       })
     ) {
       concepts.add(entry.id);
@@ -1375,12 +1496,14 @@ function extractCanonicalFeatures(article) {
   }
 
   const headlineRoots = tokenizeRoots(article.headline);
+  const properNouns = extractProperNouns(article.headline);
 
   return {
     concepts,
     teamConcepts,
     personConcepts,
     headlineRoots,
+    properNouns,
     primaryTeamConcept: teamConcepts[0] || null,
   };
 }
@@ -1428,15 +1551,25 @@ function shouldMergeArticles(anchor, candidate) {
   const sharedPersons = fA.personConcepts.filter((p) => fB.personConcepts.includes(p));
   const sharedHeadlineRoots = countIntersection(fA.headlineRoots, fB.headlineRoots);
   const sharedTeams = fA.teamConcepts.filter((t) => fB.teamConcepts.includes(t));
+  const sharedProperNouns = countIntersection(fA.properNouns || new Set(), fB.properNouns || new Set());
 
-  if (sharedTeams.length >= 2 && sharedHeadlineRoots >= 1) return true;
-  if (sharedPersons.length >= 1 && (sharedTeams.length >= 1 || sharedHeadlineRoots >= 1)) {
+  if (sharedTeams.length >= 2) return true;
+  if (
+    sharedPersons.length >= 1 &&
+    (sharedTeams.length >= 1 || sharedHeadlineRoots >= 1 || anchor.category === candidate.category)
+  ) {
+    return true;
+  }
+  if (
+    sharedProperNouns >= 1 &&
+    (anchor.category === candidate.category || sharedTeams.length >= 1 || sharedHeadlineRoots >= 2)
+  ) {
     return true;
   }
 
   const unionSize = fA.headlineRoots.size + fB.headlineRoots.size - sharedHeadlineRoots;
   const jaccard = unionSize > 0 ? sharedHeadlineRoots / unionSize : 0;
-  if (sharedHeadlineRoots >= 2 && jaccard >= 0.25) return true;
+  if (sharedHeadlineRoots >= 2 && jaccard >= 0.18) return true;
 
   return false;
 }
@@ -1511,48 +1644,69 @@ function clusterDeterministically(articles) {
 }
 
 // =========================================================================
-// Fast Gemini Translation & Synthesis for Curated English Stories (~15-25 items)
+// Fast Gemini Semantic Cross-Language Deduplication & Hebrew Translation
 // =========================================================================
-async function translateEnglishStoriesWithGemini(curatedStories) {
+function mergeStoriesGroup(groupStories) {
+  const combinedArticles = dedupeClusterArticles(groupStories.flatMap((s) => s.articles || []));
+  const withImage =
+    groupStories.find((s) => s.imageUrl && s.imageUrl !== "/default-story-bg.jpg") ||
+    groupStories[0];
+  const anchor = groupStories[0];
+  const maxWordCount = Math.max(...groupStories.map((s) => s.wordCount || 0));
+  const latestTs = Math.max(...groupStories.map((s) => s.pubDateTimestamp || Date.now()));
+  const finalStoryType = groupStories.some((s) => s.storyType === "story")
+    ? "story"
+    : "breaking";
+
+  return {
+    ...anchor,
+    imageUrl: withImage.imageUrl || "/default-story-bg.jpg",
+    storyType: finalStoryType,
+    wordCount: maxWordCount,
+    readingTimeMinutes: Math.max(1, Math.round(maxWordCount / 220)),
+    pubDateTimestamp: latestTs,
+    updatedAt: computeRelativeHebrewTime(latestTs),
+    articles: combinedArticles,
+  };
+}
+
+async function dedupeAndTranslateWithGemini(curatedStories) {
   if (!GEMINI_API_KEY) {
-    console.log("No GEMINI_API_KEY configured — skipping Hebrew translation pass.");
-    return;
+    console.log("No GEMINI_API_KEY configured — skipping Gemini semantic merge & translation pass.");
+    return curatedStories;
   }
+  if (!curatedStories || curatedStories.length === 0) return curatedStories;
 
-  const englishTargets = [];
-  curatedStories.forEach((story, idx) => {
-    if (!/[\u0590-\u05ff]/.test(story.headline)) {
-      englishTargets.push({
-        idx,
-        badge: story.competitionBadge || story.categoryLabel,
-        headline: story.headline,
-        summary: (story.summary || "").slice(0, 180),
-      });
-    }
-  });
-
-  if (englishTargets.length === 0) return;
+  const inputItems = curatedStories.map((story, idx) => ({
+    idx,
+    cat: story.category,
+    isHe: /[\u0590-\u05ff]/.test(story.headline),
+    headline: story.headline,
+    summary: (story.summary || "").slice(0, 120),
+  }));
+  const englishCount = inputItems.filter((item) => !item.isHe).length;
 
   const prompt = `You are the Chief Sports Editor of SportPulse, a Hebrew sports app.
-Translate the following ${englishTargets.length} English sports story headlines & short summaries into crisp, accurate, engaging journalistic Hebrew.
-Rules:
-- Stay 100% faithful to the facts, scores, player names, and club names in each item. Do not invent details.
-- For "טוטנהאם", use natural Hebrew sports phrasing.
-- Return ONLY valid JSON matching:
+Analyze these ${inputItems.length} stories and return compact JSON with TWO fields:
+1. "merges": Array of index groups (ONLY groups of 2+ indices) where stories cover the EXACT SAME real-world match, transfer story, player performance, or specific news event (across EN+HE or same language). NEVER include singletons. Do NOT merge unrelated stories just because they share a team or league.
+2. "translations": ONLY for items with isHe=false, translate headline & summary into crisp, factual journalistic Hebrew. Do NOT include items where isHe=true.
+
+Return ONLY valid JSON:
 {
+  "merges": [[0, 4], [12, 31]],
   "translations": [
     { "idx": 0, "headlineHe": "...", "summaryHe": "..." }
   ]
 }
 
-Items:
-${JSON.stringify(englishTargets)}`;
+Stories:
+${JSON.stringify(inputItems)}`;
 
   for (const modelName of GEMINI_MODEL_CASCADE) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
     try {
-      console.log(`Calling ${modelName} to translate ${englishTargets.length} curated English stories into Hebrew...`);
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 35000);
+      console.log(`Calling ${modelName} to deduplicate & translate ${englishCount} English / ${inputItems.length} total stories...`);
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`,
         {
@@ -1563,12 +1717,11 @@ ${JSON.stringify(englishTargets)}`;
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
               responseMimeType: "application/json",
-              temperature: 0.2,
+              temperature: 0.15,
             },
           }),
         }
       );
-      clearTimeout(timer);
 
       if (!res.ok) {
         const errBody = await res.text();
@@ -1580,9 +1733,15 @@ ${JSON.stringify(englishTargets)}`;
       const rawJsonText = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawJsonText) continue;
 
-      const parsed = JSON.parse(rawJsonText);
-      const items = parsed?.translations;
-      if (!Array.isArray(items)) continue;
+      const cleanedJson = rawJsonText
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/```$/i, "")
+        .trim();
+      const parsed = JSON.parse(cleanedJson);
+      const merges = Array.isArray(parsed?.merges) ? parsed.merges : [];
+      const translations = Array.isArray(parsed?.translations) ? parsed.translations : [];
+      if (englishCount > 0 && translations.length === 0) continue;
 
       const sanitizeCjk = (str = "") =>
         String(str)
@@ -1590,28 +1749,91 @@ ${JSON.stringify(englishTargets)}`;
           .replace(/\s+/g, " ")
           .trim();
 
-      let applied = 0;
-      for (const tr of items) {
-        const target = curatedStories[tr.idx];
-        if (!target) continue;
+      const usedIdxs = new Set();
+      const idxToFinalStory = new Map();
+      const mergedStories = [];
+      let semanticMergesCount = 0;
+
+      for (const group of merges) {
+        if (!Array.isArray(group)) continue;
+        const candidates = group.filter(
+          (i) => Number.isInteger(i) && curatedStories[i] && !usedIdxs.has(i)
+        );
+        if (candidates.length < 2) continue;
+
+        const heCandidate = candidates.find((i) =>
+          /[\u0590-\u05ff]/.test(curatedStories[i].headline)
+        );
+        const anchorIdx = heCandidate !== undefined ? heCandidate : candidates[0];
+        const anchorStory = curatedStories[anchorIdx];
+
+        const compatibleIdxs = [anchorIdx];
+        for (const idx of candidates) {
+          if (idx === anchorIdx) continue;
+          if (areCategoriesCompatible(anchorStory.category, curatedStories[idx].category)) {
+            compatibleIdxs.push(idx);
+          }
+        }
+        if (compatibleIdxs.length < 2) continue;
+
+        for (const idx of compatibleIdxs) usedIdxs.add(idx);
+        const merged = mergeStoriesGroup(compatibleIdxs.map((i) => curatedStories[i]));
+        semanticMergesCount++;
+        console.log(
+          `  🤖 Gemini SEMANTIC MERGE: ${compatibleIdxs
+            .map((i) => `[${i}] "${curatedStories[i].headline.slice(0, 28)}..."`)
+            .join(" + ")}`
+        );
+
+        mergedStories.push(merged);
+        for (const idx of compatibleIdxs) {
+          idxToFinalStory.set(idx, merged);
+        }
+      }
+
+      // Add all unmerged stories without ever dropping an item
+      for (let i = 0; i < curatedStories.length; i++) {
+        if (!usedIdxs.has(i)) {
+          const copy = { ...curatedStories[i] };
+          mergedStories.push(copy);
+          idxToFinalStory.set(i, copy);
+        }
+      }
+
+      let translatedCount = 0;
+      const appliedTargets = new Set();
+      for (const tr of translations) {
+        const target = idxToFinalStory.get(tr.idx);
+        if (!target || appliedTargets.has(target)) continue;
+
         const cleanHeadline = sanitizeCjk(tr.headlineHe || "");
         const cleanSummary = sanitizeCjk(tr.summaryHe || "");
-        if (cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
+        const needsHeadline = !/[\u0590-\u05ff]/.test(target.headline);
+        const needsSummary = !/[\u0590-\u05ff]/.test(target.summary);
+
+        if (needsHeadline && cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
           target.headline = cleanHeadline;
+          translatedCount++;
         }
-        if (cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
+        if ((needsHeadline || needsSummary) && cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
           target.summary = cleanSummary;
         }
-        applied++;
+        appliedTargets.add(target);
       }
-      console.log(`✨ ${modelName} translated ${applied}/${englishTargets.length} English stories into Hebrew.`);
-      return;
+
+      console.log(
+        `✨ ${modelName}: ${curatedStories.length} -> ${mergedStories.length} unique stories (${semanticMergesCount} semantic merges, ${translatedCount}/${englishCount} EN translated).`
+      );
+      return mergedStories;
     } catch (err) {
       console.warn(`${modelName} error:`, err.message);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  console.warn("Gemini translation unavailable — keeping original English headlines/summaries.");
+  console.warn("Gemini dedupe/translation unavailable — keeping deterministic clusters.");
+  return curatedStories;
 }
 
 function buildStoryObject(clusterArticles, overrides = {}) {
@@ -1696,7 +1918,39 @@ function buildStoryObject(clusterArticles, overrides = {}) {
   };
 }
 
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+    ),
+  ]);
+}
+
+async function commitBatchOps(db, ops, timeoutMs = 30000) {
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const chunk = ops.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      if (op.type === "delete") batch.delete(op.ref);
+      else batch.set(op.ref, op.data);
+    }
+    await withTimeout(
+      batch.commit(),
+      timeoutMs,
+      `Firestore batch commit (${chunk.length} ops)`
+    );
+  }
+}
+
 async function run() {
+  const watchdog = setTimeout(() => {
+    console.error("Pipeline exceeded 220s watchdog — exiting.");
+    process.exit(1);
+  }, 220000);
+  watchdog.unref();
+
   console.log("=== SportPulse v2.1 Dynamic Bilingual Scraping & Clustering Engine ===");
 
   const rawArticles = [];
@@ -1890,7 +2144,7 @@ async function run() {
     return score(b) - score(a);
   });
 
-  const curatedStories = [];
+  let curatedStories = [];
   let singleBreakingCount = 0;
   for (const s of finalStories) {
     if (s.articles.length === 1 && s.storyType === "breaking" && s.category !== "tottenham") {
@@ -1901,7 +2155,7 @@ async function run() {
     if (curatedStories.length >= 45) break;
   }
 
-  await translateEnglishStoriesWithGemini(curatedStories);
+  curatedStories = await dedupeAndTranslateWithGemini(curatedStories);
 
   console.log(
     `\nCurated ${curatedStories.length} final stories (multi-source: ${
@@ -1912,11 +2166,19 @@ async function run() {
   );
 
   // 5. Non-Destructive Firestore Persistence (Breaking: 12h, Stories: 3d max)
+  // Initialize lazily using HTTP long-polling so Node.js gRPC streams cannot hang on ECONNRESET
+  const db = initializeFirestore(app, { experimentalForceLongPolling: true });
   const now = Date.now();
   const freshIds = new Set(curatedStories.map((s) => s.id));
 
   console.log("Applying retention policy to Firestore (breaking > 12h deleted, story > 3d deleted)...");
-  const existingDocs = await getDocs(collection(db, "stories"));
+  const existingDocs = await withTimeout(
+    getDocs(collection(db, "stories")),
+    30000,
+    "Firestore getDocs(stories)"
+  );
+
+  const batchOps = [];
   let purgedCount = 0;
 
   for (const docSnap of existingDocs.docs) {
@@ -1926,26 +2188,35 @@ async function run() {
     const age = now - publishedMs;
 
     const isLegacyOrStaleVersion =
-      docSnap.id.startsWith("story-") || data.schemaVersion !== 5;
+      docSnap.id.startsWith("story-") || data.schemaVersion !== 6;
     const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
     const expiredTooOld = age > MAX_STORY_AGE_MS;
 
-    // Clean out pre-v5 docs, expired breaking news (>12h), and stories older than 3 days
+    // Clean out pre-v6 docs, expired breaking news (>12h), and stories older than 3 days
     if (isLegacyOrStaleVersion || expiredBreaking || expiredTooOld) {
-      await deleteDoc(docSnap.ref);
+      batchOps.push({ type: "delete", ref: docSnap.ref });
       purgedCount++;
     }
   }
-  console.log(`Purged ${purgedCount} expired/legacy docs.`);
 
   for (let i = 0; i < curatedStories.length; i++) {
     const story = curatedStories[i];
     const storyRef = doc(db, "stories", story.id);
-    await setDoc(storyRef, {
-      ...story,
-      schemaVersion: 5,
-      createdAt: Timestamp.fromMillis(now - i * 60000),
+    batchOps.push({
+      type: "set",
+      ref: storyRef,
+      data: {
+        ...story,
+        schemaVersion: 6,
+        createdAt: Timestamp.fromMillis(now - i * 60000),
+      },
     });
+  }
+
+  await commitBatchOps(db, batchOps, 30000);
+  console.log(`Purged ${purgedCount} expired/legacy docs.`);
+
+  for (const story of curatedStories) {
     console.log(
       `✓ Saved [${story.categoryLabel}] [${story.competitionBadge}] [${story.storyType}] "${story.headline.slice(
         0,
