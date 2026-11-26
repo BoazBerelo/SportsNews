@@ -5,13 +5,17 @@
  * off-topic/promo rejection, and v7 story schema checks.
  */
 
+/** Freshness TTL (12h) after which breaking-news stories expire from feed & Firestore. */
 export const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+/** Maximum retention window (72h) for magazine/feature stories and CDN feeds. */
 export const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
 const CJK_REGEX = /[\u3000-\u9fff\uff00-\uffef]/;
 // WHY: Catches broken model outputs like "אספיליקueta" while still allowing standalone acronyms like "NBA" or "ב-NBA".
 const MIXED_SCRIPT_INSIDE_WORD_REGEX = /[\u0590-\u05ff][a-zA-Z]|[a-zA-Z][\u0590-\u05ff]/;
 
+// WHY: Israeli Winner/Toto betting-odds promos and quiz fillers publish under regular article URLs
+// and must be dropped at ingestion so commercial odds never pollute sports journalism.
 const PROMO_OR_NOISE_PATTERNS = [
   "סובב כנרת",
   "תוכן מקודם",
@@ -26,6 +30,18 @@ const PROMO_OR_NOISE_PATTERNS = [
   "נסגרה ההרשמה",
   "כעת בערוץ one",
   "היחס ב-winner",
+  "היחס בווינר",
+  "היחס לניצחון",
+  "כל היחסים בפנים",
+  "יחסי ההימורים",
+  "יחסי הימורים",
+  "בווינר:",
+  "בווינר ",
+  "במועצה רואים",
+  "המועצה להסדר ההימורים",
+  "הימורים:",
+  "betting odds",
+  "odds to win",
   "who am i?",
   "today's other quizzes",
   "football daily quiz",

@@ -195,6 +195,218 @@ describe("Golden Test Suite — MUST MERGE Cases", () => {
     assert.equal(clusters.length, 1);
     assert.equal(clusters[0].length, 2);
   });
+
+  it("merges Shaq Hebrew greeting + Deni Avdija articles while isolating Deni Wolf (Brooklyn Nets)", () => {
+    const articles = [
+      {
+        id: "art-one-shaq",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "שאקיל לאבדיה בעברית: שלום, ברוך ה', שבת שלום",
+        excerpt: "אחרי שקלע 33 נק' ב-111:116 של פורטלנד על סן אנטוניו, הישראלי התראיין אצל האגדות.",
+        originalUrl: "https://www.one.co.il/Article/539883.html",
+      },
+      {
+        id: "art-sport5-shaq",
+        sourceId: "sport5",
+        sourceName: "ספורט 5",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "\"שלום, ברוך השם\": שאק פנה לאבדיה בעברית",
+        excerpt: "שאקיל אוניל וצ'ארלס בארקלי הרעיפו מחמאות על כוכב פורטלנד.",
+        originalUrl: "https://www.sport5.co.il/articles.aspx?FolderID=8166&docID=1",
+      },
+      {
+        id: "art-ynet-shaq",
+        sourceId: "ynet",
+        sourceName: "Ynet ספורט",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "\"שלום, ברוך השם\": שאקיל אוניל בירך בעברית, בארקלי התלהב | צפו",
+        excerpt: "אחרי עוד הצגה, שאק הפתיע את הכוכב בפנייה בעברית והוסיף עקיצה.",
+        contentParagraphs: ["דני אבדיה שמע בשידור חי את הברכה של שאקיל אוניל ב-ESPN."],
+        originalUrl: "https://www.ynet.co.il/sport/worldbasketball/article/shaq-avdija",
+      },
+      {
+        id: "art-sport5-shimi",
+        sourceId: "sport5",
+        sourceName: "ספורט 5",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "\"חולה עליך\": תגובת שימי לסל הענק של דני",
+        excerpt: "הישראלי סגר סיפור מול הספרס עם שלשת קלאץ' עם הלוח.",
+        originalUrl: "https://www.sport5.co.il/articles.aspx?FolderID=8166&docID=2",
+      },
+      {
+        id: "art-ynet-wolf",
+        sourceId: "ynet",
+        sourceName: "Ynet ספורט",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "5 נקודות לדני וולף, ברוקלין עצרה את רצף ההפסדים מול מילווקי",
+        excerpt: "ברוקלין ניצחה את מילווקי ב-NBA.",
+        originalUrl: "https://www.ynet.co.il/sport/worldbasketball/article/deni-wolf",
+      },
+    ];
+
+    const { clusters } = runDeterministicClustering(articles);
+    assert.equal(clusters.length, 2);
+    const avdijaCluster = clusters.find((cl) => cl.some((a) => a.id === "art-one-shaq"));
+    const wolfCluster = clusters.find((cl) => cl.some((a) => a.id === "art-ynet-wolf"));
+    assert.equal(avdijaCluster?.length, 4);
+    assert.equal(wolfCluster?.length, 1);
+  });
+
+  it("badges Man Utd Champions League articles as ליגת האלופות, merges them, and isolates CL roundup", () => {
+    const articles = [
+      {
+        id: "art-bbc-manutd-ucl",
+        sourceId: "bbc",
+        sourceName: "BBC Sport",
+        sourceLang: "en",
+        feedHint: "football",
+        isInternational: true,
+        headline: "Divots, howlers and bad decisions - dissecting Man Utd's draw in Lisbon",
+        excerpt: "BBC Sport breaks down the chaos amid Manchester United's rollercoaster Champions League draw against Sporting in Lisbon.",
+        originalUrl: "https://bbc.co.uk/sport/football/man-utd-sporting-draw",
+      },
+      {
+        id: "art-sky-manutd-ucl",
+        sourceId: "skysports",
+        sourceName: "Sky Sports",
+        sourceLang: "en",
+        feedHint: "football",
+        isInternational: true,
+        headline: "Poch denied first Man Utd win by Lammens howler at Sporting",
+        excerpt: "Mauricio Pochettino was denied a first victory as Manchester United head coach in Champions League action against Sporting.",
+        originalUrl: "https://skysports.com/football/poch-man-utd-sporting",
+      },
+      {
+        id: "art-espn-manutd-ucl",
+        sourceId: "espn",
+        sourceName: "ESPN FC",
+        sourceLang: "en",
+        feedHint: "football",
+        isInternational: true,
+        headline: "New coach, same mayhem: Man United remain their own worst enemy",
+        excerpt: "Man United showed signs of progress under Mauricio Pochettino, but familiar mistakes cost them a UCL win against Sporting.",
+        originalUrl: "https://espn.com/soccer/story/man-united-ucl-sporting",
+      },
+      {
+        id: "art-espn-ucl-roundup",
+        sourceId: "espn",
+        sourceName: "ESPN FC",
+        sourceLang: "en",
+        feedHint: "football",
+        isInternational: true,
+        headline: "Champions League talking points: Should Man United be happy with chaotic draw?",
+        excerpt: "Run the rule over Man United's draw with Sporting plus all the other moments from Matchday.",
+        originalUrl: "https://espn.com/soccer/story/ucl-talking-points",
+      },
+    ];
+
+    const { extracted, clusters } = runDeterministicClustering(articles);
+    for (const ex of extracted) {
+      assert.equal(ex.competitionBadge, "ליגת האלופות");
+      assert.notEqual(ex.competitionBadge, "פרמייר ליג");
+    }
+    assert.equal(extracted[3].articleKind, "roundup_multi_event");
+    assert.equal(clusters.length, 2);
+    const mergedUcl = clusters.find((cl) => cl.some((a) => a.id === "art-bbc-manutd-ucl"));
+    assert.equal(mergedUcl?.length, 3);
+  });
+
+  it("merges single-event LeBron triple-double coverage while isolating LeBron+Durant NBA roundup", () => {
+    const articles = [
+      {
+        id: "art-espn-lebron",
+        sourceId: "espn",
+        sourceName: "ESPN NBA",
+        sourceLang: "en",
+        feedHint: "nba",
+        headline: "LeBron dusts 'off the cape' to save 76ers with triple-double",
+        excerpt: "LeBron James put the 76ers on his back with a 25-point triple-double in Wednesday's NBA Cup win over Miami.",
+        originalUrl: "https://espn.com/nba/story/lebron-76ers-triple-double",
+      },
+      {
+        id: "art-one-lebron",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "טריפל דאבל ללברון ג'יימס בניצחון פילדלפיה על מיאמי",
+        excerpt: "לברון הוביל את הסיקסרס לניצחון 104:111 בגביע ה-NBA.",
+        originalUrl: "https://one.co.il/Article/lebron-76ers-miami",
+      },
+      {
+        id: "art-ynet-nba-roundup",
+        sourceId: "ynet",
+        sourceName: "Ynet ספורט",
+        sourceLang: "he",
+        feedHint: "general",
+        headline: "טריפל דאבל ללברון, דוראנט הגיע ל-33,000 נקודות",
+        excerpt: "25 נקודות לכוכב פילדלפיה על מיאמי, 20 לכוכב יוסטון מול פיניקס, ניצחון לניקס.",
+        originalUrl: "https://www.ynet.co.il/sport/worldbasketball/article/lebron-durant-roundup",
+      },
+    ];
+
+    const { extracted, clusters } = runDeterministicClustering(articles);
+    assert.equal(extracted[0].articleKind, "single_event");
+    assert.equal(extracted[1].articleKind, "single_event");
+    assert.equal(extracted[2].articleKind, "roundup_multi_event");
+    assert.equal(clusters.length, 2);
+    const lebronCluster = clusters.find((cl) => cl.some((a) => a.id === "art-espn-lebron"));
+    assert.equal(lebronCluster?.length, 2);
+  });
+
+  it("classifies Ironi Tiberias vs Hapoel Haifa preview as israeli-football (ליגת העל)", () => {
+    const res = extractEventDeterministic({
+      id: "art-one-tiberias",
+      sourceId: "one",
+      sourceName: "ONE",
+      sourceLang: "he",
+      feedHint: "general",
+      headline: "זיו: \"מכוונים ל-3 נקודות, חייבים להתחיל לנצח\"",
+      excerpt: "מאמן עירוני טבריה מתכונן למשחק נגד הפועל חיפה (שבת, 18:00).",
+      originalUrl: "https://www.one.co.il/Article/539902.html",
+    });
+    assert.equal(res.category, "israeli-football");
+    assert.equal(res.competitionBadge, "ליגת העל");
+  });
+
+  it("classifies Barcelona Champions League win in Azerbaijan (באזרבייג'אן) as uefa-tournaments, never nba", () => {
+    const res = extractEventDeterministic({
+      id: "art-ynet-barca-ucl",
+      sourceId: "ynet",
+      sourceName: "Ynet ספורט",
+      sourceLang: "he",
+      feedHint: "general",
+      headline: "כולל שלושה שערים בתשע דקות: ברצלונה הביסה את סבאח בליגת האלופות",
+      excerpt: "הקבוצה של האנזי פליק סגרה עניין עם 1:4 קליל באזרבייג'אן.",
+      originalUrl: "https://www.ynet.co.il/sport/worldsoccer/article/barca-sabah",
+    });
+    assert.equal(res.sport, "football");
+    assert.equal(res.category, "uefa-tournaments");
+    assert.equal(res.competitionBadge, "ליגת האלופות");
+  });
+
+  it("classifies Yotam Hanochi national-team / Eurobasket interview mentioning Avdija as israeli-basketball, never nba", () => {
+    const res = extractEventDeterministic({
+      id: "art-ynet-hanochi",
+      sourceId: "ynet",
+      sourceName: "Ynet ספורט",
+      sourceLang: "he",
+      feedHint: "general",
+      headline: "יותם חנוכי חולם בגדול: \"אני מוכן לנבחרת. הרווחתי את זה\"",
+      excerpt: "יותם חנוכי מחבק כל זימון, נזכר בזכייה עם אבדיה והעתודה ביורובאסקט בירושלים.",
+      originalUrl: "https://www.ynet.co.il/sport/israelibasketball/article/hanochi",
+    });
+    assert.equal(res.sport, "basketball");
+    assert.equal(res.category, "israeli-basketball");
+    assert.equal(res.competitionBadge, "ליגת ווינר סל");
+  });
 });
 
 describe("Golden Test Suite — MUST NOT MERGE & Off-Topic Guardrails", () => {
@@ -356,6 +568,15 @@ describe("Golden Test Suite — MUST NOT MERGE & Off-Topic Guardrails", () => {
       "https://www.theguardian.com/tv-and-radio/2026/nov/25/patrick-stewart-star-trek-reunion",
       "Patrick Stewart reflects on Star Trek legacy in new television special",
       650
+    );
+    assert.equal(rejected, true);
+  });
+
+  it("rejects Israeli betting odds promos such as Hapoel Beer Sheva vs Besiktas odds", () => {
+    const rejected = isOffTopicOrPromo(
+      "https://www.one.co.il/Article/539899.html",
+      "תנצח בבאטומי? היחס לניצחון של ב\"ש על בשיקטאש כל היחסים בפנים ובמועצה רואים בה אנדרדוג",
+      220
     );
     assert.equal(rejected, true);
   });

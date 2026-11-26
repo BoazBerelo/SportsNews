@@ -44,6 +44,7 @@ import {
 import {
   extractEventDeterministic,
   extractArticleEventsWithGemini,
+  canonicalizeEntityKeys,
 } from "./engine/extractEvent.mjs";
 import {
   computeEmbeddingsWithGemini,
@@ -51,6 +52,7 @@ import {
   judgeCandidatePairsWithGemini,
   clusterExtractedArticles,
   applyClusterCapsAndOrigin,
+  shouldRefreshSynthesis,
 } from "./engine/clusterEngine.mjs";
 import { applyDiversityCap } from "./engine/rankingEngine.mjs";
 import { synthesizeClustersWithGemini } from "./engine/synthesizeHebrew.mjs";
@@ -85,7 +87,8 @@ const GEMINI_MODEL_CASCADE = [
   "gemini-3.5-flash",
 ];
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
+const EXTRACTION_VERSION = 3;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -533,12 +536,21 @@ export function buildStoryObject(rawGroup) {
   const baseClassArt = cleanedArticles.find((a) => a.category === majorityCat) || primary;
 
   const finalCategory = CATEGORY_LABELS[baseClassArt.category] ? baseClassArt.category : "global-stories";
-  const finalBadge = baseClassArt.competitionBadge || CATEGORY_LABELS[finalCategory];
+  // WHY: Prefer explicit continental tournament badges (UCL/Europa/Conference) over domestic
+  // league labels when a multi-source cluster discusses a European competition tie.
+  const EUROPEAN_TOURNAMENT_BADGES = ["ליגת האלופות", "הליגה האירופית", "קונפרנס ליג"];
+  const tournamentArt = cleanedArticles.find((a) =>
+    EUROPEAN_TOURNAMENT_BADGES.includes(a.competitionBadge)
+  );
+  const finalBadge =
+    tournamentArt?.competitionBadge || baseClassArt.competitionBadge || CATEGORY_LABELS[finalCategory];
   const maxWordCount = Math.max(...cleanedArticles.map((a) => a.wordCount || 0));
   const finalStoryType = cleanedArticles.some((a) => a.storyType === "story") ? "story" : "breaking";
   const latestTs = Math.max(...cleanedArticles.map((a) => a.pubDateTimestamp || Date.now()));
 
-  const entityKeys = [...new Set(cleanedArticles.flatMap((a) => a.entityKeys || []))].slice(0, 8);
+  const entityKeys = canonicalizeEntityKeys(
+    cleanedArticles.flatMap((a) => a.entityKeys || [])
+  ).slice(0, 8);
   const articleKind = cleanedArticles.some((a) => a.articleKind === "roundup_multi_event")
     ? "roundup_multi_event"
     : primary.articleKind || "single_event";
@@ -790,7 +802,12 @@ export async function run() {
         art.id = `art-${art.sourceId}-${urlHash}`;
         const cached = cachedRawByHash.get(urlHash);
 
-        if (cached && cached.aiStatus === "done" && cached.extraction) {
+        if (
+          cached &&
+          cached.aiStatus === "done" &&
+          cached.extractionVersion === EXTRACTION_VERSION &&
+          cached.extraction
+        ) {
           // Reuse cached article + extraction at 0 AI cost
           const resolvedTs = resolveArticleTimestamp({
             rssTs: art.rssTs,
@@ -905,6 +922,14 @@ export async function run() {
   );
 
   for (const art of freshOrPendingArticles) {
+    const detBadge = art.competitionBadge;
+    const isDetTournamentBadge = [
+      "ליגת האלופות",
+      "הליגה האירופית",
+      "קונפרנס ליג",
+      "גביע המדינה",
+      "הגביע האנגלי",
+    ].includes(detBadge);
     const aiExt = extractedById.get(art.id);
     if (aiExt) {
       if (aiExt.articleKind) art.articleKind = aiExt.articleKind;
@@ -914,9 +939,28 @@ export async function run() {
         art.category = aiExt.category;
         art.categoryLabel = CATEGORY_LABELS[aiExt.category] || art.categoryLabel;
       }
-      if (aiExt.competitionBadge) art.competitionBadge = aiExt.competitionBadge;
-      if (aiExt.entityKeys?.length) art.entityKeys = aiExt.entityKeys;
+      // WHY: Explicit continental tournament badges (UCL/Europa/Conference) detected from article text
+      // must never be downgraded to domestic leagues (e.g. Premier League) by model output.
+      if (isDetTournamentBadge) {
+        art.competitionBadge = detBadge;
+        if (
+          art.category !== "tottenham" &&
+          art.category !== "israeli-football" &&
+          ["ליגת האלופות", "הליגה האירופית", "קונפרנס ליג"].includes(detBadge)
+        ) {
+          art.category = "uefa-tournaments";
+          art.categoryLabel = CATEGORY_LABELS["uefa-tournaments"];
+        }
+      } else if (aiExt.competitionBadge) {
+        art.competitionBadge = aiExt.competitionBadge;
+      }
+      art.entityKeys = canonicalizeEntityKeys([
+        ...(art.entityKeys || []),
+        ...(Array.isArray(aiExt.entityKeys) ? aiExt.entityKeys : []),
+      ]);
       if (aiExt.eventFingerprintEn) art.eventFingerprintEn = aiExt.eventFingerprintEn;
+    } else {
+      art.entityKeys = canonicalizeEntityKeys(art.entityKeys || []);
     }
 
     rawDocsToWrite.push({
@@ -934,6 +978,7 @@ export async function run() {
         author: art.author || "",
         wordCount: art.wordCount,
         contentParagraphs: (art.contentParagraphs || []).slice(0, 12),
+        extractionVersion: EXTRACTION_VERSION,
         aiStatus: pendingIds.has(art.id) ? "pending_ai" : "done",
         extraction: {
           articleKind: art.articleKind,
@@ -984,12 +1029,56 @@ export async function run() {
   const rankedStories = applyDiversityCap(builtStories, { topN: 10, maxPerCategory: 3, now });
   const curatedStories = rankedStories.slice(0, 45);
 
-  // 7. Grounded Hebrew Synthesis & Self-Healing Script Validator
-  const { stories: finalStories, repairedCount } = await synthesizeClustersWithGemini(
-    curatedStories,
-    GEMINI_API_KEY,
-    GEMINI_MODEL_CASCADE
-  );
+  // Load existing Firestore stories early so shouldRefreshSynthesis avoids redundant AI calls
+  let existingStories = { docs: [] };
+  const existingStoriesById = new Map();
+  try {
+    existingStories = await withTimeout(
+      getDocs(collection(db, "stories")),
+      30000,
+      "Firestore getDocs(stories)"
+    );
+    for (const d of existingStories.docs) {
+      existingStoriesById.set(d.id, d.data());
+    }
+  } catch (err) {
+    console.warn("Could not load existing stories before synthesis:", err.message);
+  }
+
+  // 7. Grounded Hebrew Synthesis & Self-Healing Script Validator (gated by cluster growth milestones)
+  const storiesToSynthesize = [];
+  for (const st of curatedStories) {
+    const prev = existingStoriesById.get(st.id);
+    const hasPrevSynth =
+      prev &&
+      prev.schemaVersion === SCHEMA_VERSION &&
+      typeof prev.summary === "string" &&
+      prev.summary.length > 10 &&
+      Array.isArray(prev.tldrBullets) &&
+      prev.tldrBullets.length > 0;
+    const prevCount = prev?.independentSourceCount || prev?.articles?.length || 0;
+    const nextCount = st.independentSourceCount || st.articles?.length || 1;
+    const statusChanged = prev ? prev.storyType !== st.storyType : false;
+
+    if (hasPrevSynth && !shouldRefreshSynthesis(prevCount, nextCount, statusChanged)) {
+      st.headline = prev.headline || st.headline;
+      st.summary = prev.summary;
+      st.tldrBullets = prev.tldrBullets;
+    } else {
+      storiesToSynthesize.push(st);
+    }
+  }
+
+  let repairedCount = 0;
+  if (storiesToSynthesize.length > 0) {
+    const synthResult = await synthesizeClustersWithGemini(
+      storiesToSynthesize,
+      GEMINI_API_KEY,
+      GEMINI_MODEL_CASCADE
+    );
+    repairedCount = synthResult.repairedCount;
+  }
+  const finalStories = curatedStories;
 
   const validFinalStories = [];
   for (const st of finalStories) {
@@ -1004,16 +1093,10 @@ export async function run() {
   console.log(
     `\nFinal Curated: ${validFinalStories.length} stories (multi-source: ${
       validFinalStories.filter((s) => s.articles.length > 1).length
-    }, repaired Hebrew: ${repairedCount}).`
+    }, synthesized: ${storiesToSynthesize.length}, repaired Hebrew: ${repairedCount}).`
   );
 
   // 8. Atomic Firestore Persistence + Retention Policy + CDN JSON Export
-  const existingStories = await withTimeout(
-    getDocs(collection(db, "stories")),
-    30000,
-    "Firestore getDocs(stories)"
-  );
-
   const freshIds = new Set(validFinalStories.map((s) => s.id));
   const batchOps = [...rawDocsToWrite];
   for (const ref of rawDocsToPrune) batchOps.push({ type: "delete", ref });
