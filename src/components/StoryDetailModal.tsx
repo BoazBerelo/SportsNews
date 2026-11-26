@@ -127,13 +127,14 @@ export const StoryDetailModal: React.FC<StoryDetailModalProps> = ({
           
           {/* Hero Banner */}
           <div className="relative h-56 sm:h-72 w-full rounded-2xl overflow-hidden shadow-xl bg-black">
+            {/* WHY: object-top keeps faces and heads intact on vertical/square hero crops */}
             <img
               src={story.imageUrl || "/default-story-bg.jpg"}
               alt={story.headline}
               onError={(e) => {
                 e.currentTarget.src = "/default-story-bg.jpg";
               }}
-              className="w-full h-full object-cover"
+              className="w-full h-full object-cover object-top"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-[#12161f] via-black/30 to-transparent" />
             

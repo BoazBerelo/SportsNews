@@ -262,10 +262,18 @@ export function buildGoogleNewsRssUrl(query, lang = "he") {
  */
 export const SPORTS_GLOSSARY_HE = {
   "Tottenham Hotspur": "טוטנהאם הוטספור",
+  "Manchester United": "מנצ'סטר יונייטד",
+  "Sporting Lisbon": "ספורטינג ליסבון",
+  "Philadelphia 76ers": "פילדלפיה סיקסרס",
   "Luca Williams-Barnett": "לוקה ויליאמס-בארנט",
   "Roberto De Zerbi": "רוברטו דה זרבי",
+  "Mauricio Pochettino": "מאוריסיו פוצ'טינו",
   "Victor Wembanyama": "ויקטור וומבניאמה",
   "Deni Avdija": "דני אבדיה",
+  "LeBron James": "לברון ג'יימס",
+  "Shaquille O'Neal": "שאקיל אוניל",
+  "Charles Barkley": "צ'ארלס בארקלי",
+  "Jaylen Brown": "ג'יילן בראון",
   "Ran Ben Shimon": "רן בן שמעון",
   "Maccabi Haifa": "מכבי חיפה",
   "Maccabi Tel Aviv": "מכבי תל אביב",

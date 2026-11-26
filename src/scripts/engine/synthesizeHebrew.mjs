@@ -20,20 +20,30 @@ export async function synthesizeClustersWithGemini(stories, apiKey, modelCascade
     return { stories, repairedCount: 0 };
   }
 
-  const targets = stories.map((story, idx) => ({
-    idx,
-    needsHeadlineHe: !/[\u0590-\u05ff]/.test(story.headline),
-    headline: story.headline,
-    category: story.categoryLabel,
-    sources: (story.articles || []).slice(0, 4).map((a) => ({
-      sourceId: a.sourceId,
-      sourceName: a.sourceName,
-      headline: a.headline,
-      lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 180),
-    })),
-  }));
+  let repairedCount = 0;
+  // WHY: Chunking into 15-story batches prevents single large payloads from triggering timeouts
+  // or 503 drops across the cascade, ensuring English stories get cleanly translated into Hebrew.
+  const BATCH_SIZE = 15;
 
-  const prompt = `You are the Chief Hebrew Sports Editor of SportPulse.
+  for (let start = 0; start < stories.length; start += BATCH_SIZE) {
+    if (start > 0) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    const batch = stories.slice(start, start + BATCH_SIZE);
+    const targets = batch.map((story, idx) => ({
+      idx,
+      needsHeadlineHe: !/[\u0590-\u05ff]/.test(story.headline),
+      headline: story.headline,
+      category: story.categoryLabel,
+      sources: (story.articles || []).slice(0, 4).map((a) => ({
+        sourceId: a.sourceId,
+        sourceName: a.sourceName,
+        headline: a.headline,
+        lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 180),
+      })),
+    }));
+
+    const prompt = `You are the Chief Hebrew Sports Editor of SportPulse.
 Generate crisp, grounded Hebrew editorial metadata for these ${targets.length} story clusters.
 
 RULES:
@@ -49,89 +59,91 @@ RULES:
 Return ONLY valid JSON: { "clusters": [ ... ] }
 Stories: ${JSON.stringify(targets)}`;
 
-  let repairedCount = 0;
-
-  for (const modelName of modelCascade) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 45000);
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-        {
-          method: "POST",
-          signal: ctrl.signal,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: "application/json", temperature: 0.15 },
-          }),
+    for (const modelName of modelCascade) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 35000);
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
+          {
+            method: "POST",
+            signal: ctrl.signal,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: "application/json", temperature: 0.15 },
+            }),
+          }
+        );
+        if (!res.ok) {
+          console.warn(`  Synthesize batch fallback (${modelName}): HTTP ${res.status}`);
+          continue;
         }
-      );
-      if (!res.ok) continue;
 
-      const data = await res.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!rawText) continue;
+        const data = await res.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) continue;
 
-      const parsed = JSON.parse(
-        rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim()
-      );
-      if (!Array.isArray(parsed?.clusters)) continue;
+        const parsed = JSON.parse(
+          rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim()
+        );
+        if (!Array.isArray(parsed?.clusters)) continue;
 
-      const brokenFields = [];
+        const brokenFields = [];
 
-      for (const cl of parsed.clusters) {
-        const story = stories[cl.idx];
-        if (!story) continue;
+        for (const cl of parsed.clusters) {
+          const story = batch[cl.idx];
+          if (!story) continue;
 
-        const cleanHeadline = sanitizeHebrewText(cl.headlineHe || "");
-        const cleanSummary = sanitizeHebrewText(cl.summaryHe || "");
-        const cleanBullets = Array.isArray(cl.tldrBullets)
-          ? cl.tldrBullets.map((b) => sanitizeHebrewText(b)).filter((b) => /[\u0590-\u05ff]/.test(b)).slice(0, 3)
-          : [];
+          const cleanHeadline = sanitizeHebrewText(cl.headlineHe || "");
+          const cleanSummary = sanitizeHebrewText(cl.summaryHe || "");
+          const cleanBullets = Array.isArray(cl.tldrBullets)
+            ? cl.tldrBullets.map((b) => sanitizeHebrewText(b)).filter((b) => /[\u0590-\u05ff]/.test(b)).slice(0, 3)
+            : [];
 
-        if (cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
-          const check = validateHebrewText(cleanHeadline);
-          if (check.valid) {
-            if (!/[\u0590-\u05ff]/.test(story.headline) || story.articles.length > 1) {
-              story.headline = cleanHeadline;
+          if (cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
+            const check = validateHebrewText(cleanHeadline);
+            if (check.valid) {
+              if (!/[\u0590-\u05ff]/.test(story.headline) || story.articles.length > 1) {
+                story.headline = cleanHeadline;
+              }
+            } else {
+              brokenFields.push({ idx: cl.idx, field: "headline", text: cleanHeadline });
             }
-          } else {
-            brokenFields.push({ idx: cl.idx, field: "headline", text: cleanHeadline });
+          }
+
+          if (cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
+            const check = validateHebrewText(cleanSummary);
+            if (check.valid) {
+              story.summary = cleanSummary;
+            } else {
+              brokenFields.push({ idx: cl.idx, field: "summary", text: cleanSummary });
+            }
+          }
+
+          if (cleanBullets.length > 0) {
+            story.tldrBullets = cleanBullets.filter((b) => validateHebrewText(b).valid);
           }
         }
 
-        if (cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
-          const check = validateHebrewText(cleanSummary);
-          if (check.valid) {
-            story.summary = cleanSummary;
-          } else {
-            brokenFields.push({ idx: cl.idx, field: "summary", text: cleanSummary });
+        // Repair any mixed-script tokens (e.g. "אספיליקueta" -> "אספיליקואטה") automatically
+        if (brokenFields.length > 0) {
+          const repaired = await repairBrokenHebrewTokens(brokenFields, apiKey, modelName);
+          for (const fix of repaired) {
+            const st = batch[fix.idx];
+            if (!st || !validateHebrewText(fix.fixed).valid) continue;
+            if (fix.field === "headline") st.headline = fix.fixed;
+            if (fix.field === "summary") st.summary = fix.fixed;
+            repairedCount++;
           }
         }
 
-        if (cleanBullets.length > 0) {
-          story.tldrBullets = cleanBullets.filter((b) => validateHebrewText(b).valid);
-        }
+        break;
+      } catch {
+        // Cascade to next model
+      } finally {
+        clearTimeout(timer);
       }
-
-      // Repair any mixed-script tokens (e.g. "אספיליקueta" -> "אספיליקואטה") automatically
-      if (brokenFields.length > 0) {
-        const repaired = await repairBrokenHebrewTokens(brokenFields, apiKey, modelName);
-        for (const fix of repaired) {
-          const st = stories[fix.idx];
-          if (!st || !validateHebrewText(fix.fixed).valid) continue;
-          if (fix.field === "headline") st.headline = fix.fixed;
-          if (fix.field === "summary") st.summary = fix.fixed;
-          repairedCount++;
-        }
-      }
-
-      return { stories, repairedCount };
-    } catch {
-      // Cascade to next model
-    } finally {
-      clearTimeout(timer);
     }
   }
 

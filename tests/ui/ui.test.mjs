@@ -202,3 +202,16 @@ describe("TypeScript Compilation Check", () => {
     });
   });
 });
+
+describe("Hero Image Top-Bias Framing (No Head Cropping)", () => {
+  it("applies object-top to hero <img> elements in StoryCard.tsx and StoryDetailModal.tsx", () => {
+    const cardSource = fs.readFileSync(path.join(ROOT_DIR, "src/components/StoryCard.tsx"), "utf8");
+    const modalSource = fs.readFileSync(
+      path.join(ROOT_DIR, "src/components/StoryDetailModal.tsx"),
+      "utf8"
+    );
+
+    assert.ok(cardSource.includes("object-cover object-top"));
+    assert.ok(modalSource.includes("object-cover object-top"));
+  });
+});

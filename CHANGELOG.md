@@ -2,6 +2,16 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.2.1] - 2026-11-26 (`fix/phase0-live-qa-fixes`)
+
+### Fixed
+- **Hero Image Top-Bias Framing (`StoryCard.tsx`, `StoryDetailModal.tsx`):** Added `object-top` to hero `<img>` containers so portrait-oriented player and coach photos never crop heads at the top edge.
+- **Israeli Betting Odds Filtering (`validators.mjs`):** Expanded `PROMO_OR_NOISE_PATTERNS` to block Winner/Toto odds filler (`"היחס לניצחון"`, `"כל היחסים בפנים"`, `"בווינר:"`, `"במועצה רואים"`, etc.) at ingestion.
+- **Competition Badge Priority (`extractEvent.mjs`, `fetchAndCluster.mjs`):** Added `detectExplicitCompetitionBadge()` so explicit continental tournament cues (`"ליגת האלופות"`, `"הליגה האירופית"`, `"קונפרנס ליג"`) always override a club's default domestic league badge (`פרמייר ליג`, `לה ליגה`) and added `"man united"` club aliases.
+- **NBA Player Disambiguation & Clustering (`extractEvent.mjs`, `clusterEngine.mjs`):** Added Shaquille O'Neal, Charles Barkley, LeBron James, Kevin Durant, Mauricio Pochettino, and Israeli Premier League clubs; added `canonicalizeEntityKeys()` to strip generic league/player slugs from `entityKeys`; disambiguated Hebrew `"דני"`/`"שאק"` references to Deni Avdija while isolating Deni Wolf (Brooklyn Nets) and Yotam Hanochi's Eurobasket coverage; fixed `"באזר"` substring collision with `"באזרבייג'אן"` and thousands-comma splitting on `"33,000"` in `detectArticleKind()`.
+- **Batch Hebrew Synthesis & Incremental Milestone Caching (`synthesizeHebrew.mjs`, `fetchAndCluster.mjs`):** Chunked `synthesizeClustersWithGemini()` into 15-story paced batches to eliminate single-shot timeouts on English headlines, restored the working Gemini cascade, wired `shouldRefreshSynthesis()` against Firestore `stories` prior to synthesis, and bumped `SCHEMA_VERSION` to `8` (`EXTRACTION_VERSION = 3`).
+- **QA & Glossary (`tests/engine/golden.test.mjs`, `tests/ui/ui.test.mjs`, `sourcesRegistry.mjs`):** Expanded `SPORTS_GLOSSARY_HE` and added 8 new regression assertions across Engine (`28/28`) and UI (`6/6`) suites.
+
 ## [0.2.0] - 2026-11-26 (`feat/phase0-core-engine`)
 
 ### Added

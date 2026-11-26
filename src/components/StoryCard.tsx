@@ -68,13 +68,14 @@ export const StoryCard: React.FC<StoryCardProps> = ({
         className="relative h-48 sm:h-52 w-full overflow-hidden bg-black/40 cursor-pointer"
         onClick={() => onOpenDetails(story, currentArticle)}
       >
+        {/* WHY: object-top prevents slicing off players' or coaches' heads on portrait photos */}
         <img
           src={story.imageUrl || "/default-story-bg.jpg"}
           alt={story.headline}
           onError={(e) => {
             e.currentTarget.src = "/default-story-bg.jpg";
           }}
-          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+          className="w-full h-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
           loading="lazy"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#161a22] via-[#161a22]/30 to-black/60" />
