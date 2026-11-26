@@ -13,6 +13,12 @@ import { Story } from "@/types/story";
 const STORIES_COLLECTION = "stories";
 const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
+/**
+ * Map a Firestore QuerySnapshot into validated v7 Story records, dropping legacy mock IDs
+ * and documents whose real publication timestamp exceeds 3 days.
+ * @param snapshot - Firestore snapshot from `stories` collection.
+ * @returns Filtered list of fresh Story entities.
+ */
 function mapSnapshotToFreshStories(snapshot: QuerySnapshot<DocumentData>): Story[] {
   const now = Date.now();
   const stories: Story[] = [];
@@ -38,6 +44,13 @@ function mapSnapshotToFreshStories(snapshot: QuerySnapshot<DocumentData>): Story
       categoryLabel: data.categoryLabel,
       competitionBadge: data.competitionBadge,
       storyType: data.storyType,
+      articleKind: data.articleKind,
+      entityKeys: Array.isArray(data.entityKeys) ? data.entityKeys : undefined,
+      tldrBullets: Array.isArray(data.tldrBullets) ? data.tldrBullets : undefined,
+      originSourceName: data.originSourceName,
+      independentSourceCount: data.independentSourceCount,
+      gravityScore: data.gravityScore,
+      schemaVersion: data.schemaVersion,
       updatedAt: data.updatedAt,
       pubDateTimestamp: data.pubDateTimestamp,
       readingTimeMinutes: data.readingTimeMinutes,
@@ -51,7 +64,9 @@ function mapSnapshotToFreshStories(snapshot: QuerySnapshot<DocumentData>): Story
 }
 
 /**
- * Fetch fresh stories from Firestore.
+ * Fetch fresh clustered stories from Firestore ordered by creation time descending.
+ * Never falls back to mock seed data.
+ * @returns Promise resolving to an array of Story items (empty array on error or empty DB).
  */
 export async function getStoriesFromFirestore(): Promise<Story[]> {
   try {
@@ -71,7 +86,10 @@ export async function getStoriesFromFirestore(): Promise<Story[]> {
 }
 
 /**
- * Real-time listener for fresh stories from Firestore
+ * Subscribe to real-time updates on the Firestore `stories` collection.
+ * Preserves existing UI state on transient listener errors rather than falling back to mock data.
+ * @param callback - Invoked whenever a fresh snapshot arrives.
+ * @returns Unsubscribe cleanup function.
  */
 export function subscribeToStories(callback: (stories: Story[]) => void) {
   try {

@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:engine": "node --test tests/engine/*.test.mjs",
+    "test:ui": "node --test tests/ui/*.test.mjs",
+    "test": "npm run test:engine && npm run test:ui"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",

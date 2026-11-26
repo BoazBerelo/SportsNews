@@ -30,6 +30,9 @@ yarn-error.log*
 # vercel
 .vercel
 
+# generated CDN JSON feeds
+/public/feeds/*.json
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts

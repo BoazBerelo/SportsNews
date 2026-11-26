@@ -8,30 +8,20 @@ import { StoryDetailModal } from "@/components/StoryDetailModal";
 import { BottomNav } from "@/components/BottomNav";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
 import { subscribeToStories, getStoriesFromFirestore } from "@/lib/firestoreService";
+import { isFreshRealStory, filterStoriesForView, FeedTab } from "@/lib/storyFilters";
 import { Filter, Bookmark } from "lucide-react";
 
-const STORIES_CACHE_KEY = "sportpulse_cached_stories_v5";
-const MAX_STORY_AGE_MS = 72 * 3600 * 1000;
+const STORIES_CACHE_KEY = "sportpulse_cached_stories_v7";
 
-function isFreshRealStory(story: Story): boolean {
-  if (!story || !story.id || story.id.startsWith("story-")) return false;
-  if (
-    typeof story.pubDateTimestamp === "number" &&
-    Date.now() - story.pubDateTimestamp > MAX_STORY_AGE_MS
-  ) {
-    return false;
-  }
-  if (story.updatedAt && /לפני ([4-9]|\d{2,}) ימים/.test(story.updatedAt)) {
-    return false;
-  }
-  return true;
-}
-
+/**
+ * Main SportPulse feed page component handling real-time Firestore sync, local cache hydration,
+ * bottom navigation filtering, saved bookmarks, and article detail modal state.
+ */
 export default function Home() {
   const [stories, setStories] = useState<Story[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState<SportCategory>("all");
-  const [currentBottomTab, setCurrentBottomTab] = useState<"feed" | "breaking" | "stories" | "saved">("feed");
+  const [currentBottomTab, setCurrentBottomTab] = useState<FeedTab>("feed");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdatedText, setLastUpdatedText] = useState("עודכן עכשיו");
   const [activeModalStory, setActiveModalStory] = useState<Story | null>(null);
@@ -57,7 +47,7 @@ export default function Home() {
       if (cachedRaw) {
         const parsed = JSON.parse(cachedRaw);
         if (Array.isArray(parsed)) {
-          const freshCached = parsed.filter(isFreshRealStory);
+          const freshCached = parsed.filter((st: Story) => isFreshRealStory(st));
           if (freshCached.length > 0) {
             setStories(freshCached);
             setIsLoading(false);
@@ -86,7 +76,7 @@ export default function Home() {
   // Subscribe to real-time Firestore updates
   useEffect(() => {
     const unsubscribe = subscribeToStories((firestoreStories) => {
-      const fresh = (firestoreStories || []).filter(isFreshRealStory);
+      const fresh = (firestoreStories || []).filter((st) => isFreshRealStory(st));
       if (fresh.length > 0) {
         setStories(fresh);
         try {
@@ -110,7 +100,7 @@ export default function Home() {
     setIsRefreshing(true);
     try {
       const latestStories = await getStoriesFromFirestore();
-      const fresh = (latestStories || []).filter(isFreshRealStory);
+      const fresh = (latestStories || []).filter((st) => isFreshRealStory(st));
       if (fresh.length > 0) {
         setStories(fresh);
         setLastUpdatedText("עודכן עכשיו מסונכרן");
@@ -145,25 +135,12 @@ export default function Home() {
   };
 
   // Filter stories based on selected category and bottom navigation tab
-  const filteredStories = stories.filter((story) => {
-    // 1. Bottom Nav filter
-    if (currentBottomTab === "breaking" && story.storyType !== "breaking") {
-      return false;
-    }
-    if (currentBottomTab === "stories" && story.storyType !== "story") {
-      return false;
-    }
-    if (currentBottomTab === "saved" && !savedStoryIds.includes(story.id)) {
-      return false;
-    }
-
-    // 2. Horizontal Category filter
-    if (selectedCategory !== "all" && story.category !== selectedCategory) {
-      return false;
-    }
-
-    return true;
-  });
+  const filteredStories = filterStoriesForView(
+    stories,
+    currentBottomTab,
+    selectedCategory,
+    savedStoryIds
+  );
 
   return (
     <main className="min-h-screen bg-[#0d0f14] pb-24 max-w-2xl mx-auto border-x border-[#212734]/40 shadow-2xl">
