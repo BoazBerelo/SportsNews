@@ -23,6 +23,7 @@ import {
 import {
   buildStoryObject,
   determineStoryType,
+  planFirestoreSyncDeletes,
 } from "../../src/scripts/fetchAndCluster.mjs";
 
 describe("Hebrew Script Purity Validator", () => {
@@ -252,5 +253,66 @@ describe("Story Schema Contract & buildStoryObject", () => {
     const scriptCheck = validateStoryContract(corruptedHebrew);
     assert.equal(scriptCheck.valid, false);
     assert.equal(scriptCheck.errors.length, 2);
+  });
+
+  it("plans atomic deletions of zombie same-version duplicates via planFirestoreSyncDeletes", () => {
+    const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const makeFreshStory = (id, url) => ({
+      id,
+      schemaVersion: 9,
+      storyType: "breaking",
+      pubDateTimestamp: now - 10 * 60 * 1000,
+      articles: [{ originalUrl: url }],
+    });
+
+    const freshStories = Array.from({ length: 12 }, (_, idx) =>
+      makeFreshStory(`cluster-fresh-${idx}`, `https://example.com/fresh-${idx}`)
+    );
+    const existingDocs = [
+      {
+        id: "cluster-fresh-0",
+        ref: "ref-keep-0",
+        data: freshStories[0],
+      },
+      {
+        // Same schemaVersion (9), still fresh, but superseded cluster ID (e.g. Barcelona NBA -> UCL fix)
+        id: "cluster-zombie-nba-barca",
+        ref: "ref-zombie-delete",
+        data: {
+          schemaVersion: 9,
+          storyType: "breaking",
+          category: "nba",
+          pubDateTimestamp: now - 5 * 60 * 1000,
+          articles: [{ originalUrl: "https://example.com/fresh-0" }],
+        },
+      },
+      {
+        // Stale unrelated doc no longer in curated feed
+        id: "cluster-dropped-old",
+        ref: "ref-dropped-delete",
+        data: {
+          schemaVersion: 9,
+          storyType: "story",
+          pubDateTimestamp: now - 10 * 3600 * 1000,
+          articles: [{ originalUrl: "https://example.com/old-1" }],
+        },
+      },
+    ];
+
+    const atomicDeletes = planFirestoreSyncDeletes(existingDocs, freshStories, {
+      schemaVersion: 9,
+      now,
+      minFreshGuard: 10,
+    });
+    assert.deepEqual(atomicDeletes, ["ref-zombie-delete", "ref-dropped-delete"]);
+
+    // During an outage (< minFreshGuard), preserve unrelated valid docs while still purging URL-superseded ones
+    const partialFresh = freshStories.slice(0, 3);
+    const outageDeletes = planFirestoreSyncDeletes(existingDocs, partialFresh, {
+      schemaVersion: 9,
+      now,
+      minFreshGuard: 10,
+    });
+    assert.deepEqual(outageDeletes, ["ref-zombie-delete"]);
   });
 });

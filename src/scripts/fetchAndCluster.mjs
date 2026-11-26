@@ -46,6 +46,7 @@ import {
   extractArticleEventsWithGemini,
   canonicalizeEntityKeys,
 } from "./engine/extractEvent.mjs";
+import { DEFAULT_GEMINI_MODELS } from "./engine/geminiClient.mjs";
 import {
   computeEmbeddingsWithGemini,
   findCandidatePairs,
@@ -80,15 +81,10 @@ const firebaseConfig = {
 };
 
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
-const GEMINI_MODEL_CASCADE = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.6-flash",
-  "gemini-flash-lite-latest",
-  "gemini-3.5-flash",
-];
+const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
-const SCHEMA_VERSION = 8;
-const EXTRACTION_VERSION = 3;
+const SCHEMA_VERSION = 9;
+const EXTRACTION_VERSION = 4;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -456,19 +452,26 @@ async function fetchFullArticleDetails(url, sourceId) {
 
     let readabilityParagraphs = [];
     let readabilityByline = "";
-    try {
-      const dom = new JSDOM(html, { url });
-      const reader = new Readability(dom.window.document);
-      const parsed = reader.parse();
-      if (parsed?.content) {
-        const $r = cheerio.load(parsed.content);
-        readabilityParagraphs = dedupeParagraphs(
-          $r("p, li, h2, h3").map((_, el) => $r(el).text()).get()
-        );
+    const preReadabilityWords = Math.max(
+      countWords(jsonLd.paragraphs.join(" ")),
+      countWords(selectorParagraphs.join(" "))
+    );
+    // WHY: Skip expensive JSDOM+Readability parsing when JSON-LD or site selectors already captured the full body.
+    if (preReadabilityWords < 120) {
+      try {
+        const dom = new JSDOM(html, { url });
+        const reader = new Readability(dom.window.document);
+        const parsed = reader.parse();
+        if (parsed?.content) {
+          const $r = cheerio.load(parsed.content);
+          readabilityParagraphs = dedupeParagraphs(
+            $r("p, li, h2, h3").map((_, el) => $r(el).text()).get()
+          );
+        }
+        readabilityByline = parsed?.byline || "";
+      } catch {
+        // Ignore Readability edge failures
       }
-      readabilityByline = parsed?.byline || "";
-    } catch {
-      // Ignore Readability edge failures
     }
 
     const candidates = [jsonLd.paragraphs, selectorParagraphs, readabilityParagraphs];
@@ -669,6 +672,57 @@ function writeCdnFeeds(stories) {
 }
 
 /**
+ * Plan which existing Firestore `stories` documents must be deleted during atomic sync.
+ * WHY: Deleting only expired/older-version docs previously left zombie duplicates in Firestore
+ * whenever a story's deterministic cluster ID changed across runs. During healthy runs
+ * (>= minFreshGuard), Firestore mirrors `validFinalStories` 1:1; during outages, only expired,
+ * stale-version, or URL-superseded docs are removed.
+ * @param {{ id: string, ref?: any, data: object }[]} existingDocs
+ * @param {object[]} validFinalStories
+ * @param {{ schemaVersion?: number, now?: number, minFreshGuard?: number }} [opts]
+ * @returns {any[]} References of documents to delete.
+ */
+export function planFirestoreSyncDeletes(
+  existingDocs,
+  validFinalStories,
+  { schemaVersion = SCHEMA_VERSION, now = Date.now(), minFreshGuard = 10 } = {}
+) {
+  const freshIds = new Set(validFinalStories.map((s) => s.id));
+  const freshUrls = new Set(
+    validFinalStories
+      .flatMap((s) => (s.articles || []).map((a) => canonicalizeUrl(a.originalUrl)))
+      .filter(Boolean)
+  );
+  const atomicMirror = validFinalStories.length >= minFreshGuard;
+  const toDelete = [];
+
+  for (const entry of existingDocs) {
+    if (freshIds.has(entry.id)) continue;
+    const data = entry.data || {};
+
+    if (atomicMirror) {
+      toDelete.push(entry.ref);
+      continue;
+    }
+
+    const publishedMs = data.pubDateTimestamp || data.createdAt?.toMillis?.() || 0;
+    const age = now - publishedMs;
+    const staleVersion = entry.id.startsWith("story-") || data.schemaVersion !== schemaVersion;
+    const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
+    const expiredTooOld = age > MAX_STORY_AGE_MS;
+    const supersededByUrl = (data.articles || []).some((a) =>
+      freshUrls.has(canonicalizeUrl(a.originalUrl))
+    );
+
+    if (staleVersion || expiredBreaking || expiredTooOld || supersededByUrl) {
+      toDelete.push(entry.ref);
+    }
+  }
+
+  return toDelete;
+}
+
+/**
  * Execute the full Phase 0 incremental ingestion, clustering, synthesis, and persistence run.
  */
 export async function run() {
@@ -712,78 +766,89 @@ export async function run() {
   const rawArticles = [];
   const seenUrls = new Set();
 
-  // 1. Fetch RSS + Atom Feeds
-  for (const feed of SOURCES_REGISTRY) {
-    try {
-      console.log(`Scanning: ${feed.sourceName} (${feed.feedHint})...`);
-      const res = await fetchWithTimeout(feed.url, 9000, true);
-      if (!res.ok) {
-        console.warn(`  Feed HTTP ${res.status} for ${feed.sourceName}`);
-        continue;
-      }
-      const xml = await res.text();
-      if (!xml || xml.length < 100) continue;
-
-      const parsed = parser.parse(xml);
-      const rssItems = parsed?.rss?.channel?.item;
-      const atomEntries = parsed?.feed?.entry;
-      const rawList = rssItems || atomEntries || [];
-      const list = Array.isArray(rawList) ? rawList : [rawList];
-
-      let added = 0;
-      for (const item of list) {
-        if (!item || added >= feed.limit) break;
-        const headline = cleanText(decodeXmlText(item.title));
-        const descRaw = item.description || item.summary || item.content || "";
-        const excerpt = cleanText(decodeXmlText(descRaw)).slice(0, 240);
-        const linkRaw = rssItems ? decodeXmlText(item.link) : extractAtomLink(item.link);
-        const originalUrl = canonicalizeUrl(linkRaw);
-
-        if (!headline || headline.length < 8 || !originalUrl) continue;
-        if (seenUrls.has(originalUrl)) continue;
-
-        const dateStr = item.pubDate || item.published || item.updated;
-        const rawTs = dateStr ? new Date(dateStr).getTime() : null;
-        const rssTs = rawTs && Number.isFinite(rawTs) ? rawTs : null;
-        if (rssTs && now - rssTs > MAX_STORY_AGE_MS) continue;
-        if (isOffTopicOrPromo(originalUrl, `${headline} ${excerpt}`)) continue;
-
-        seenUrls.add(originalUrl);
-
-        let imageUrl = "";
-        if (item.enclosure?.["@_url"]) imageUrl = item.enclosure["@_url"];
-        else if (item["media:content"]?.["@_url"]) imageUrl = item["media:content"]["@_url"];
-        else if (Array.isArray(item["media:content"]) && item["media:content"][0]?.["@_url"]) {
-          imageUrl = item["media:content"][0]["@_url"];
-        } else if (item["media:thumbnail"]?.["@_url"]) {
-          imageUrl = item["media:thumbnail"]["@_url"];
+  // 1 & 2. Fetch ALL RSS + Atom feeds AND HTML scrapers in parallel for fast startup
+  const feedScanResults = await Promise.allSettled(
+    SOURCES_REGISTRY.map(async (feed) => {
+      try {
+        const res = await fetchWithTimeout(feed.url, 9000, true);
+        if (!res.ok) {
+          console.warn(`  Feed HTTP ${res.status} for ${feed.sourceName}`);
+          return [];
         }
+        const xml = await res.text();
+        if (!xml || xml.length < 100) return [];
 
-        rawArticles.push({
-          sourceId: feed.sourceId,
-          sourceName: feed.sourceName,
-          sourceLang: feed.sourceLang,
-          isInternational: feed.isInternational,
-          sourceTier: feed.tier,
-          isPaywalled: feed.isPaywalled,
-          feedHint: feed.feedHint,
-          headline,
-          excerpt,
-          originalUrl,
-          imageUrl: cleanImageUrl(imageUrl),
-          rssTs,
-        });
-        added++;
+        const parsed = parser.parse(xml);
+        const rssItems = parsed?.rss?.channel?.item;
+        const atomEntries = parsed?.feed?.entry;
+        const rawList = rssItems || atomEntries || [];
+        const list = Array.isArray(rawList) ? rawList : [rawList];
+
+        const feedItems = [];
+        for (const item of list) {
+          if (!item || feedItems.length >= feed.limit) break;
+          const headline = cleanText(decodeXmlText(item.title));
+          const descRaw = item.description || item.summary || item.content || "";
+          const excerpt = cleanText(decodeXmlText(descRaw)).slice(0, 240);
+          const linkRaw = rssItems ? decodeXmlText(item.link) : extractAtomLink(item.link);
+          const originalUrl = canonicalizeUrl(linkRaw);
+
+          if (!headline || headline.length < 8 || !originalUrl) continue;
+
+          const dateStr = item.pubDate || item.published || item.updated;
+          const rawTs = dateStr ? new Date(dateStr).getTime() : null;
+          const rssTs = rawTs && Number.isFinite(rawTs) ? rawTs : null;
+          if (rssTs && now - rssTs > MAX_STORY_AGE_MS) continue;
+          if (isOffTopicOrPromo(originalUrl, `${headline} ${excerpt}`)) continue;
+
+          let imageUrl = "";
+          if (item.enclosure?.["@_url"]) imageUrl = item.enclosure["@_url"];
+          else if (item["media:content"]?.["@_url"]) imageUrl = item["media:content"]["@_url"];
+          else if (Array.isArray(item["media:content"]) && item["media:content"][0]?.["@_url"]) {
+            imageUrl = item["media:content"][0]["@_url"];
+          } else if (item["media:thumbnail"]?.["@_url"]) {
+            imageUrl = item["media:thumbnail"]["@_url"];
+          }
+
+          feedItems.push({
+            sourceId: feed.sourceId,
+            sourceName: feed.sourceName,
+            sourceLang: feed.sourceLang,
+            isInternational: feed.isInternational,
+            sourceTier: feed.tier,
+            isPaywalled: feed.isPaywalled,
+            feedHint: feed.feedHint,
+            headline,
+            excerpt,
+            originalUrl,
+            imageUrl: cleanImageUrl(imageUrl),
+            rssTs,
+          });
+        }
+        console.log(`  ✓ ${feedItems.length} items from ${feed.sourceName} (${feed.feedHint})`);
+        return feedItems;
+      } catch (err) {
+        console.warn(`Feed error (${feed.sourceName}):`, err.message);
+        return [];
       }
-      console.log(`  ✓ ${added} items from ${feed.sourceName}`);
-    } catch (err) {
-      console.warn(`Feed error (${feed.sourceName}):`, err.message);
-    }
-  }
+    })
+  );
 
-  // 2. Scrape ONE & Sport5
-  rawArticles.push(...(await fetchOneArticles(seenUrls, 12)));
-  rawArticles.push(...(await fetchSport5Articles(seenUrls, 10)));
+  const [oneScraped, sport5Scraped] = await Promise.all([
+    fetchOneArticles(new Set(), 12),
+    fetchSport5Articles(new Set(), 10),
+  ]);
+
+  const orderedSources = [
+    ...feedScanResults.flatMap((r) => (r.status === "fulfilled" ? r.value : [])),
+    ...oneScraped,
+    ...sport5Scraped,
+  ];
+  for (const art of orderedSources) {
+    if (!art?.originalUrl || seenUrls.has(art.originalUrl)) continue;
+    seenUrls.add(art.originalUrl);
+    rawArticles.push(art);
+  }
 
   console.log(`\nTotal unique queued: ${rawArticles.length}. Resolving cache & full articles...`);
 
@@ -805,43 +870,48 @@ export async function run() {
         if (
           cached &&
           cached.aiStatus === "done" &&
-          cached.extractionVersion === EXTRACTION_VERSION &&
-          cached.extraction
+          cached.extractionVersion === EXTRACTION_VERSION
         ) {
-          // Reuse cached article + extraction at 0 AI cost
-          const resolvedTs = resolveArticleTimestamp({
-            rssTs: art.rssTs,
-            htmlTs: cached.htmlTs || null,
-            firstSeenAt: cached.firstSeenAt,
-            now,
-          });
-          Object.assign(art, {
-            contentParagraphs: cached.contentParagraphs || [art.excerpt || art.headline],
-            wordCount: cached.wordCount || 120,
-            excerpt: cached.excerpt || art.excerpt,
-            imageUrl: art.imageUrl || cached.imageUrl || "",
-            author: cached.author || "",
-            firstSeenAt: cached.firstSeenAt || now,
-            pubDateTimestamp: resolvedTs,
-            publishedAt: formatIsraelTime(resolvedTs),
-            ...cached.extraction,
-          });
-          art.storyType = determineStoryType(
-            art.headline,
-            art.contentParagraphs,
-            art.wordCount,
-            art.sourceLang
-          );
-          if (now - art.pubDateTimestamp > MAX_STORY_AGE_MS) {
-            art.skipReason = "cached article > 3d";
+          if (cached.isOffTopicOrBetting) {
+            art.skipReason = "cached ai off-topic / betting";
             return;
           }
-          if (art.storyType === "breaking" && now - art.pubDateTimestamp > TWELVE_HOURS_MS) {
-            art.skipReason = "expired breaking news (>12h)";
+          if (cached.extraction) {
+            // Reuse cached article + extraction at 0 AI cost
+            const resolvedTs = resolveArticleTimestamp({
+              rssTs: art.rssTs,
+              htmlTs: cached.htmlTs || null,
+              firstSeenAt: cached.firstSeenAt,
+              now,
+            });
+            Object.assign(art, {
+              contentParagraphs: cached.contentParagraphs || [art.excerpt || art.headline],
+              wordCount: cached.wordCount || 120,
+              excerpt: cached.excerpt || art.excerpt,
+              imageUrl: art.imageUrl || cached.imageUrl || "",
+              author: cached.author || "",
+              firstSeenAt: cached.firstSeenAt || now,
+              pubDateTimestamp: resolvedTs,
+              publishedAt: formatIsraelTime(resolvedTs),
+              ...cached.extraction,
+            });
+            art.storyType = determineStoryType(
+              art.headline,
+              art.contentParagraphs,
+              art.wordCount,
+              art.sourceLang
+            );
+            if (now - art.pubDateTimestamp > MAX_STORY_AGE_MS) {
+              art.skipReason = "cached article > 3d";
+              return;
+            }
+            if (art.storyType === "breaking" && now - art.pubDateTimestamp > TWELVE_HOURS_MS) {
+              art.skipReason = "expired breaking news (>12h)";
+              return;
+            }
+            cachedReadyArticles.push(art);
             return;
           }
-          cachedReadyArticles.push(art);
-          return;
         }
 
         // Fetch full HTML details for new or previously pending_ai URLs
@@ -911,6 +981,56 @@ export async function run() {
     );
   }
 
+  // Re-hydrate valid 1-3 day cached magazine stories that rotated off RSS frontpages
+  for (const [urlHash, cached] of cachedRawByHash.entries()) {
+    const canonUrl = canonicalizeUrl(cached.originalUrl);
+    if (!canonUrl || seenUrls.has(canonUrl)) continue;
+    if (
+      cached.aiStatus !== "done" ||
+      cached.isOffTopicOrBetting ||
+      cached.extractionVersion !== EXTRACTION_VERSION ||
+      !cached.extraction ||
+      !cached.headline
+    ) {
+      continue;
+    }
+    const resolvedTs = resolveArticleTimestamp({
+      rssTs: null,
+      htmlTs: cached.htmlTs || null,
+      firstSeenAt: cached.firstSeenAt,
+      now,
+    });
+    if (now - resolvedTs > MAX_STORY_AGE_MS) continue;
+    const paragraphs = cached.contentParagraphs || [cached.excerpt || cached.headline];
+    const wordCount = cached.wordCount || 120;
+    const storyType = determineStoryType(cached.headline, paragraphs, wordCount, cached.sourceLang || "en");
+    if (storyType !== "story") continue;
+
+    const meta = getSourceMeta(cached.sourceId);
+    seenUrls.add(canonUrl);
+    cachedReadyArticles.push({
+      id: `art-${cached.sourceId}-${urlHash}`,
+      urlHash,
+      sourceId: cached.sourceId,
+      sourceName: cached.sourceName || cached.sourceId,
+      sourceLang: cached.sourceLang || "en",
+      sourceTier: cached.sourceTier || meta.tier,
+      isPaywalled: typeof cached.isPaywalled === "boolean" ? cached.isPaywalled : meta.isPaywalled,
+      headline: cached.headline,
+      excerpt: cached.excerpt || "",
+      imageUrl: cached.imageUrl || "",
+      author: cached.author || "",
+      originalUrl: canonUrl,
+      contentParagraphs: paragraphs,
+      wordCount,
+      firstSeenAt: cached.firstSeenAt || now,
+      pubDateTimestamp: resolvedTs,
+      publishedAt: formatIsraelTime(resolvedTs),
+      storyType,
+      ...cached.extraction,
+    });
+  }
+
   // 4. Context-based AI Event Extraction (`Extract`) on new/pending articles ONLY
   console.log(
     `Incremental Cache Hit: ${cachedReadyArticles.length} cached | New/Pending Extract: ${freshOrPendingArticles.length}`
@@ -932,6 +1052,9 @@ export async function run() {
     ].includes(detBadge);
     const aiExt = extractedById.get(art.id);
     if (aiExt) {
+      if (aiExt.isOffTopicOrBetting) {
+        art.skipReason = "ai off-topic / betting odds";
+      }
       if (aiExt.articleKind) art.articleKind = aiExt.articleKind;
       if (aiExt.sport) art.sport = aiExt.sport;
       if (aiExt.gender) art.gender = aiExt.gender;
@@ -954,13 +1077,16 @@ export async function run() {
       } else if (aiExt.competitionBadge) {
         art.competitionBadge = aiExt.competitionBadge;
       }
-      art.entityKeys = canonicalizeEntityKeys([
-        ...(art.entityKeys || []),
-        ...(Array.isArray(aiExt.entityKeys) ? aiExt.entityKeys : []),
-      ]);
+      if (Array.isArray(aiExt.people)) {
+        art.people = aiExt.people;
+      }
+      art.entityKeys = canonicalizeEntityKeys(
+        [...(art.entityKeys || []), ...(Array.isArray(aiExt.entityKeys) ? aiExt.entityKeys : [])],
+        art.people || []
+      );
       if (aiExt.eventFingerprintEn) art.eventFingerprintEn = aiExt.eventFingerprintEn;
     } else {
-      art.entityKeys = canonicalizeEntityKeys(art.entityKeys || []);
+      art.entityKeys = canonicalizeEntityKeys(art.entityKeys || [], art.people || []);
     }
 
     rawDocsToWrite.push({
@@ -970,6 +1096,11 @@ export async function run() {
         urlHash: art.urlHash,
         originalUrl: art.originalUrl,
         sourceId: art.sourceId,
+        sourceName: art.sourceName,
+        sourceLang: art.sourceLang,
+        sourceTier: art.sourceTier,
+        isPaywalled: Boolean(art.isPaywalled),
+        headline: art.headline,
         firstSeenAt: art.firstSeenAt,
         htmlTs: art.htmlTs || null,
         pubDateTimestamp: art.pubDateTimestamp,
@@ -979,6 +1110,7 @@ export async function run() {
         wordCount: art.wordCount,
         contentParagraphs: (art.contentParagraphs || []).slice(0, 12),
         extractionVersion: EXTRACTION_VERSION,
+        isOffTopicOrBetting: Boolean(aiExt?.isOffTopicOrBetting),
         aiStatus: pendingIds.has(art.id) ? "pending_ai" : "done",
         extraction: {
           articleKind: art.articleKind,
@@ -988,7 +1120,7 @@ export async function run() {
           categoryLabel: art.categoryLabel,
           competitionBadge: art.competitionBadge,
           entityKeys: art.entityKeys || [],
-          playerIds: art.playerIds || [],
+          people: art.people || [],
           eventFingerprintEn: art.eventFingerprintEn || "",
           signalScore: art.signalScore || 50,
         },
@@ -1096,27 +1228,19 @@ export async function run() {
     }, synthesized: ${storiesToSynthesize.length}, repaired Hebrew: ${repairedCount}).`
   );
 
-  // 8. Atomic Firestore Persistence + Retention Policy + CDN JSON Export
-  const freshIds = new Set(validFinalStories.map((s) => s.id));
+  // 8. Atomic Firestore Persistence (Exact 1:1 Mirror on Healthy Runs) + CDN JSON Export
   const batchOps = [...rawDocsToWrite];
   for (const ref of rawDocsToPrune) batchOps.push({ type: "delete", ref });
 
-  let purgedCount = 0;
-  for (const docSnap of existingStories.docs) {
-    if (freshIds.has(docSnap.id)) continue;
-    const data = docSnap.data();
-    const publishedMs = data.pubDateTimestamp || data.createdAt?.toMillis?.() || 0;
-    const age = now - publishedMs;
-
-    const staleVersion = docSnap.id.startsWith("story-") || data.schemaVersion !== SCHEMA_VERSION;
-    const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
-    const expiredTooOld = age > MAX_STORY_AGE_MS;
-
-    if (staleVersion || expiredBreaking || expiredTooOld) {
-      batchOps.push({ type: "delete", ref: docSnap.ref });
-      purgedCount++;
-    }
+  const deleteRefs = planFirestoreSyncDeletes(
+    existingStories.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() })),
+    validFinalStories,
+    { schemaVersion: SCHEMA_VERSION, now }
+  );
+  for (const ref of deleteRefs) {
+    batchOps.push({ type: "delete", ref });
   }
+  const purgedCount = deleteRefs.length;
 
   for (let i = 0; i < validFinalStories.length; i++) {
     const story = validFinalStories[i];

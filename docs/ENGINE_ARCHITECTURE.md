@@ -1,35 +1,35 @@
 # SportPulse Phase 0 Engine Architecture
 
-This document describes the modular news ingestion, deduplication, synthesis, and serving architecture implemented in `src/scripts/fetchAndCluster.mjs` and `src/scripts/engine/`.
+This document describes the modular news ingestion, deduplication, synthesis, and serving architecture implemented in `src/scripts/fetchAndCluster.mjs`, `src/scripts/engine/`, and the client CDN/Firestore layer (`src/lib/firestoreService.ts`, `src/app/page.tsx`).
 
 ---
 
-## 1. End-to-End Pipeline (`Incremental + Extract -> Embed -> Judge`)
+## 1. End-to-End Pipeline (`Parallel Scan + Incremental Extract -> Embed -> Judge`)
 
-1. **Layered Ingestion (`sourcesRegistry.mjs` + scrapers):**
-   - **Layer 1:** Official RSS/Atom feeds with publisher tier metadata (`tier1`, `tier2`, `opinion`) and `isPaywalled` flags.
-   - **Layer 2:** HTML scrapers (`ONE`, `Sport5`) + `buildGoogleNewsRssUrl()` query helper for onboarding new clubs without brittle scraping.
+1. **Concurrent Tiered Ingestion (`sourcesRegistry.mjs` + `fetchAndCluster.mjs`):**
+   - **Layer 1 & 2 Parallel Scan:** All `SOURCES_REGISTRY` RSS/Atom feeds and HTML scrapers (`ONE`, `Sport5`) run concurrently via `Promise.allSettled()`, then deduplicate URLs in priority order.
+   - **Fast HTML Parsing:** Runs `JSDOM` + `@mozilla/readability` only when JSON-LD or site selectors yield `< 120` words.
 2. **Timestamp Integrity & Cache (`raw_articles`):**
    - Each canonical URL is hashed (`urlHash`).
-   - Previously processed URLs with `aiStatus === "done"` skip re-fetching and AI extraction (`O(1)` AI calls per article).
-   - For direct HTML scrapers lacking RSS `pubDate`, `extractTruePublishedTimestamp()` parses JSON-LD `datePublished`, `article:published_time`, and `<time datetime>`, while `resolveArticleTimestamp()` locks `firstSeenAt` permanently.
-3. **Context-Based Atomic Event Extraction (`extractEvent.mjs`):**
-   - Zero hardcoded `person -> team` mappings (a coach moving clubs is classified purely from the current article's own context).
-   - Classifies every article into `articleKind`: `single_event`, `roundup_multi_event`, or `feature_opinion`, and assigns composite keys `(sport:gender:teamId)`.
-   - Failed Gemini extractions enter the `pending_ai` retry queue cleanly rather than dropping stories.
+   - Previously processed URLs with `aiStatus === "done"` and matching `EXTRACTION_VERSION` reuse cached extractions at `0` AI cost (`O(1)` AI per article), including 1–3 day deep magazine `story` articles.
+   - `extractTruePublishedTimestamp()` parses JSON-LD `datePublished`, `article:published_time`, and `<time datetime>`, while `resolveArticleTimestamp()` freezes `firstSeenAt` permanently.
+3. **Zero-Hardcoding Atomic Event Extraction (`extractEvent.mjs` + `geminiClient.mjs`):**
+   - Contains **zero** hardcoded club rosters or player tables.
+   - Structural fallback helpers determine `articleKind` (`single_event`, `roundup_multi_event`, `feature_opinion`), `detectExplicitCompetitionBadge()` (continental UEFA tournaments always take precedence over domestic league names), and sport/gender context.
+   - `extractArticleEventsWithGemini()` calls `callGeminiJson()` in paced 12-article batches with jittered backoff retries to dynamically extract `category`, `competitionBadge`, `entityKeys` (`{sport}:{gender}:{club}`), `people`, `isOffTopicOrBetting`, and normalized English event fingerprints. Failed items enter `pending_ai` for incremental retry.
 4. **Two-Stage Clustering (`clusterEngine.mjs`):**
    - **Structural Gate (`canArticlesPotentiallyMerge`):** Strictly blocks merges if either article is `roundup_multi_event`, if `sport` or `gender` differs (`men !== women`), or if publication gap exceeds 36 hours.
    - **Stage A (Candidate Search):** Dense `gemini-embedding-001` cosine similarity (or normalized atomic-event fingerprint similarity offline).
-   - **Stage B (Pairwise `YES / NO` Judge):** Evaluates shortlisted candidate pairs only, rejecting distinct matches or distinct events on the same team, then runs Union-Find with anti-snowball verification and `applyClusterCapsAndOrigin` (max 8 sources, max 2 per outlet).
+   - **Stage B (Pairwise `YES / NO` Judge):** Evaluates shortlisted candidate pairs in 40-pair chunks via `callGeminiJson()`, then runs Union-Find with anti-snowball verification and `applyClusterCapsAndOrigin` (max 8 sources, max 2 per outlet).
 5. **League-Agnostic Ranking (`rankingEngine.mjs`):**
    - `computeStoryGravity()` scores independent consensus, Tier 1 presence, editorial depth, gentle locale affinity, and recency decay — without static league bias.
    - `applyDiversityCap()` prevents any single category from occupying more than 3 of the top 10 default slots.
 6. **Grounded Hebrew Synthesis & Self-Healing (`synthesizeHebrew.mjs` & `validators.mjs`):**
-   - Produces grounded `headline`, `summary`, and `tldrBullets` using `SPORTS_GLOSSARY_HE`.
-   - `validateHebrewText()` flags CJK glyphs or mixed Latin/Hebrew characters glued inside a token, triggering automatic repair retries.
-7. **Atomic Persistence & CDN Snapshots:**
-   - Commits pruned `raw_articles` and `stories` (`schemaVersion: 7`) in atomic `writeBatch` chunks via HTTP long-polling (`experimentalForceLongPolling: true`).
-   - Exports lightweight JSON feeds to `public/feeds/all.json` and `public/feeds/{category}.json` (`gitignored`).
+   - Synthesizes grounded `headline`, `summary`, and `tldrBullets` in 12-story batches (gated by `shouldRefreshSynthesis()` on `1 -> 2 -> 4 -> 8` cluster milestones) using `SPORTS_GLOSSARY_HE`.
+   - `validateHebrewText()` detects CJK glyphs or mixed Latin/Hebrew characters glued inside a token, triggering automatic repair retries.
+7. **Atomic Mirror Persistence & Instant CDN Startup:**
+   - `planFirestoreSyncDeletes()` turns healthy runs (`validFinalStories.length >= minFreshGuard`) into an exact 1:1 mirror of `validFinalStories`, purging all superseded same-version cluster IDs (`schemaVersion: 9`) alongside expired docs via atomic `writeBatch` chunks.
+   - Exports lightweight JSON snapshots to `public/feeds/all.json` and `public/feeds/{category}.json` (`gitignored`), which `src/app/page.tsx` hydrates immediately on startup via `getStoriesFromCdnFeed()` before syncing live Firestore updates in the background.
 
 ---
 

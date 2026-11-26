@@ -7,15 +7,21 @@ import { StoryCard } from "@/components/StoryCard";
 import { StoryDetailModal } from "@/components/StoryDetailModal";
 import { BottomNav } from "@/components/BottomNav";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
-import { subscribeToStories, getStoriesFromFirestore } from "@/lib/firestoreService";
+import {
+  subscribeToStories,
+  getStoriesFromFirestore,
+  getStoriesFromCdnFeed,
+} from "@/lib/firestoreService";
 import { isFreshRealStory, filterStoriesForView, FeedTab } from "@/lib/storyFilters";
 import { Filter, Bookmark } from "lucide-react";
 
-const STORIES_CACHE_KEY = "sportpulse_cached_stories_v7";
+const STORIES_CACHE_KEY = "sportpulse_cached_stories_v9";
+const INITIAL_LOAD_TIMEOUT_MS = 6000;
 
 /**
- * Main SportPulse feed page component handling real-time Firestore sync, local cache hydration,
- * bottom navigation filtering, saved bookmarks, and article detail modal state.
+ * Main SportPulse feed page component handling instant CDN feed hydration, non-blocking
+ * real-time Firestore sync, local cache hydration, bottom navigation filtering, saved
+ * bookmarks, and article detail modal state.
  */
 export default function Home() {
   const [stories, setStories] = useState<Story[]>([]);
@@ -28,7 +34,7 @@ export default function Home() {
   const [activeModalArticle, setActiveModalArticle] = useState<SourceArticle | null>(null);
   const [savedStoryIds, setSavedStoryIds] = useState<string[]>([]);
 
-  // Load saved story IDs and fresh cached stories from localStorage on mount
+  // Load saved story IDs and fresh v9 local cache immediately on mount
   useEffect(() => {
     try {
       const raw = localStorage.getItem("sportpulse_saved_stories");
@@ -73,33 +79,75 @@ export default function Home() {
     });
   };
 
-  // Subscribe to real-time Firestore updates
+  // CDN-first hydration + non-blocking real-time Firestore sync with hard loading timeout
   useEffect(() => {
-    const unsubscribe = subscribeToStories((firestoreStories) => {
-      const fresh = (firestoreStories || []).filter((st) => isFreshRealStory(st));
-      if (fresh.length > 0) {
-        setStories(fresh);
+    let mounted = true;
+    let receivedRealtimeSync = false;
+
+    const loadingFailsafe = setTimeout(() => {
+      if (mounted) setIsLoading(false);
+    }, INITIAL_LOAD_TIMEOUT_MS);
+
+    // WHY: CDN feed resolves in <100ms on Firebase Hosting edge so cold WebChannel never stalls startup.
+    getStoriesFromCdnFeed("all", 4000).then((cdnStories) => {
+      if (!mounted || receivedRealtimeSync) return;
+      const freshCdn = (cdnStories || []).filter((st) => isFreshRealStory(st));
+      if (freshCdn.length > 0) {
+        setStories(freshCdn);
+        setIsLoading(false);
         try {
-          localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
+          localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(freshCdn));
         } catch {
           // Ignore storage write errors
         }
       }
-      setIsLoading(false);
     });
 
+    const unsubscribe = subscribeToStories(
+      (firestoreStories) => {
+        if (!mounted) return;
+        receivedRealtimeSync = true;
+        clearTimeout(loadingFailsafe);
+        const fresh = (firestoreStories || []).filter((st) => isFreshRealStory(st));
+        if (fresh.length > 0) {
+          setStories(fresh);
+          try {
+            localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
+          } catch {
+            // Ignore storage write errors
+          }
+        }
+        setIsLoading(false);
+      },
+      () => {
+        if (mounted) {
+          clearTimeout(loadingFailsafe);
+          setIsLoading(false);
+        }
+      }
+    );
+
     return () => {
+      mounted = false;
+      clearTimeout(loadingFailsafe);
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
     };
   }, []);
 
-  // Handle manual refresh
+  // Handle manual refresh with 6s timeout and CDN fallback
   const handleRefresh = async () => {
     setIsRefreshing(true);
     try {
-      const latestStories = await getStoriesFromFirestore();
+      const firestorePromise = getStoriesFromFirestore();
+      const timeoutPromise = new Promise<Story[]>((resolve) =>
+        setTimeout(() => resolve([]), INITIAL_LOAD_TIMEOUT_MS)
+      );
+      let latestStories = await Promise.race([firestorePromise, timeoutPromise]);
+      if (latestStories.length === 0) {
+        latestStories = await getStoriesFromCdnFeed("all", 4000);
+      }
       const fresh = (latestStories || []).filter((st) => isFreshRealStory(st));
       if (fresh.length > 0) {
         setStories(fresh);
