@@ -1,0 +1,256 @@
+/**
+ * @fileoverview Unit & Contract Tests for SportPulse Engine Validators, Timestamps,
+ * Ranking Gravity / Diversity Cap, Cluster Caps, Synthesis Cost Control, and v7 Story Schema.
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  validateHebrewText,
+  extractTruePublishedTimestamp,
+  resolveArticleTimestamp,
+  validateStoryContract,
+} from "../../src/scripts/engine/validators.mjs";
+import {
+  computeStoryGravity,
+  applyDiversityCap,
+} from "../../src/scripts/engine/rankingEngine.mjs";
+import {
+  applyClusterCapsAndOrigin,
+  shouldRefreshSynthesis,
+} from "../../src/scripts/engine/clusterEngine.mjs";
+import {
+  buildStoryObject,
+  determineStoryType,
+} from "../../src/scripts/fetchAndCluster.mjs";
+
+describe("Hebrew Script Purity Validator", () => {
+  it("rejects stray CJK/fullwidth artifacts such as כオスונוס", () => {
+    const res = validateHebrewText("שער ניצחון של כオスונוס בדקה ה-90");
+    assert.equal(res.valid, false);
+    assert.ok(res.issues.some((msg) => msg.includes("CJK")));
+  });
+
+  it("rejects mid-word Latin characters glued inside a Hebrew word such as ססאר אספיליקueta", () => {
+    const res = validateHebrewText("המגן ססאר אספיליקueta חתם לשנתיים");
+    assert.equal(res.valid, false);
+    assert.ok(res.issues.some((msg) => msg.includes("mixed Latin/Hebrew")));
+  });
+
+  it("accepts clean Hebrew mixed with standalone English acronyms and hyphenated prefixes", () => {
+    const res = validateHebrewText("דני אבדיה מככב ב-NBA · Tier 1 · WSL");
+    assert.equal(res.valid, true);
+    assert.deepEqual(res.issues, []);
+  });
+});
+
+describe("True Publication Timestamp Extraction & firstSeenAt Locking", () => {
+  it("extracts ISO publication timestamp from JSON-LD datePublished", () => {
+    const iso = "2026-11-25T18:30:00Z";
+    const html = `
+      <html><head>
+        <script type="application/ld+json">
+          {"@context":"https://schema.org","@type":"NewsArticle","datePublished":"${iso}"}
+        </script>
+      </head><body></body></html>
+    `;
+    assert.equal(extractTruePublishedTimestamp(html), new Date(iso).getTime());
+  });
+
+  it("extracts ISO publication timestamp from OpenGraph article:published_time meta tag", () => {
+    const iso = "2026-11-25T14:15:00+02:00";
+    const html = `
+      <html><head>
+        <meta property="article:published_time" content="${iso}" />
+      </head><body></body></html>
+    `;
+    assert.equal(extractTruePublishedTimestamp(html), new Date(iso).getTime());
+  });
+
+  it("freezes firstSeenAt when neither HTML nor RSS provides a newer date, and caps future timestamps", () => {
+    const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const frozenFirstSeen = now - 20 * 3600 * 1000;
+
+    const resolvedFrozen = resolveArticleTimestamp({
+      rssTs: null,
+      htmlTs: null,
+      firstSeenAt: frozenFirstSeen,
+      now,
+    });
+    assert.equal(resolvedFrozen, frozenFirstSeen);
+
+    const futureHtml = now + 5 * 3600 * 1000;
+    const resolvedCapped = resolveArticleTimestamp({
+      rssTs: null,
+      htmlTs: futureHtml,
+      firstSeenAt: frozenFirstSeen,
+      now,
+    });
+    assert.equal(resolvedCapped, now);
+  });
+});
+
+describe("Universal Story Gravity & Anti-Monoculture Diversity Cap", () => {
+  it("ranks higher independent consensus above single-source stories without league hardcoding", () => {
+    const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const consensusIsraeliBball = {
+      id: "cluster-consensus",
+      category: "israeli-basketball",
+      storyType: "breaking",
+      pubDateTimestamp: now - 3600 * 1000,
+      independentSourceCount: 4,
+      articles: [
+        { sourceId: "one", sourceLang: "he", sourceTier: "tier1" },
+        { sourceId: "sport5", sourceLang: "he", sourceTier: "tier1" },
+        { sourceId: "walla", sourceLang: "he", sourceTier: "tier1" },
+        { sourceId: "ynet", sourceLang: "he", sourceTier: "tier1" },
+      ],
+    };
+    const singleUefa = {
+      id: "cluster-single-uefa",
+      category: "uefa-tournaments",
+      storyType: "breaking",
+      pubDateTimestamp: now - 3600 * 1000,
+      independentSourceCount: 1,
+      articles: [{ sourceId: "espn", sourceLang: "en", sourceTier: "tier1" }],
+    };
+
+    assert.ok(
+      computeStoryGravity(consensusIsraeliBball, now) > computeStoryGravity(singleUefa, now)
+    );
+  });
+
+  it("caps top-10 feed slots at a maximum of 3 items per category when diverse stories exist", () => {
+    const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const stories = [];
+
+    // 6 high-scoring NBA stories
+    for (let i = 0; i < 6; i++) {
+      stories.push({
+        id: `nba-${i}`,
+        category: "nba",
+        storyType: "story",
+        pubDateTimestamp: now - i * 60000,
+        independentSourceCount: 5,
+        articles: [
+          { sourceId: "espn", sourceLang: "en", sourceTier: "tier1" },
+          { sourceId: "one", sourceLang: "he", sourceTier: "tier1" },
+        ],
+      });
+    }
+
+    // 8 diverse non-NBA stories across 4 categories
+    const otherCats = ["tottenham", "israeli-football", "uefa-tournaments", "euroleague"];
+    for (let i = 0; i < 8; i++) {
+      const cat = otherCats[i % otherCats.length];
+      stories.push({
+        id: `other-${i}`,
+        category: cat,
+        storyType: "breaking",
+        pubDateTimestamp: now - i * 60000,
+        independentSourceCount: 2,
+        articles: [
+          { sourceId: "bbc", sourceLang: "en", sourceTier: "tier1" },
+          { sourceId: "sport5", sourceLang: "he", sourceTier: "tier1" },
+        ],
+      });
+    }
+
+    const ranked = applyDiversityCap(stories, { topN: 10, maxPerCategory: 3, now });
+    const top10 = ranked.slice(0, 10);
+    const countsByCategory = new Map();
+    for (const s of top10) {
+      countsByCategory.set(s.category, (countsByCategory.get(s.category) || 0) + 1);
+    }
+
+    assert.equal(top10.length, 10);
+    for (const [cat, count] of countsByCategory.entries()) {
+      assert.ok(count <= 3, `Category ${cat} exceeded cap in top 10 with ${count} items`);
+    }
+  });
+});
+
+describe("Cluster Caps, Origin Tracking & Synthesis Milestone Cost Control", () => {
+  it("caps clusters at 8 articles total, 2 per publisher, and records earliest originSourceName", () => {
+    const baseTs = Date.UTC(2026, 10, 26, 8, 0, 0);
+    const clusterArticles = [
+      { sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "BBC 1", originalUrl: "https://bbc.co.uk/1", pubDateTimestamp: baseTs + 30000, wordCount: 400 },
+      { sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "BBC 2", originalUrl: "https://bbc.co.uk/2", pubDateTimestamp: baseTs + 40000, wordCount: 380 },
+      { sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "BBC 3", originalUrl: "https://bbc.co.uk/3", pubDateTimestamp: baseTs + 50000, wordCount: 360 },
+      { sourceId: "guardian", sourceName: "The Guardian", sourceLang: "en", headline: "Guardian 1", originalUrl: "https://guardian.com/1", pubDateTimestamp: baseTs + 20000, wordCount: 500 },
+      { sourceId: "skysports", sourceName: "Sky Sports", sourceLang: "en", headline: "Sky 1", originalUrl: "https://skysports.com/1", pubDateTimestamp: baseTs + 60000, wordCount: 350 },
+      { sourceId: "footballlondon", sourceName: "Football.London", sourceLang: "en", headline: "FL 1", originalUrl: "https://fl.co.uk/1", pubDateTimestamp: baseTs + 70000, wordCount: 340 },
+      { sourceId: "cartilage", sourceName: "Cartilage Free Captain", sourceLang: "en", headline: "CFC 1", originalUrl: "https://cfc.com/1", pubDateTimestamp: baseTs + 80000, wordCount: 330 },
+      { sourceId: "espn", sourceName: "ESPN FC", sourceLang: "en", headline: "ESPN 1", originalUrl: "https://espn.com/1", pubDateTimestamp: baseTs + 90000, wordCount: 320 },
+      { sourceId: "one", sourceName: "ONE", sourceLang: "he", headline: "ONE 1", originalUrl: "https://one.co.il/1", pubDateTimestamp: baseTs, wordCount: 300 },
+      { sourceId: "sport5", sourceName: "ספורט 5", sourceLang: "he", headline: "Sport5 1", originalUrl: "https://sport5.co.il/1", pubDateTimestamp: baseTs + 10000, wordCount: 290 },
+      { sourceId: "walla", sourceName: "וואלה! ספורט", sourceLang: "he", headline: "Walla 1", originalUrl: "https://walla.co.il/1", pubDateTimestamp: baseTs + 15000, wordCount: 280 },
+    ];
+
+    const result = applyClusterCapsAndOrigin(clusterArticles);
+    assert.equal(result.originSourceName, "ONE");
+    assert.equal(result.articles.length, 8);
+
+    const bbcCount = result.articles.filter((a) => a.sourceId === "bbc").length;
+    assert.ok(bbcCount <= 2, `Expected max 2 articles per publisher, got ${bbcCount}`);
+    assert.equal(result.independentSourceCount, new Set(result.articles.map((a) => a.sourceId)).size);
+  });
+
+  it("triggers shouldRefreshSynthesis at 1 -> 2 -> 4 -> 8 milestones and skips 2 -> 3", () => {
+    assert.equal(shouldRefreshSynthesis(0, 1), true);
+    assert.equal(shouldRefreshSynthesis(1, 2), true);
+    assert.equal(shouldRefreshSynthesis(2, 3), false);
+    assert.equal(shouldRefreshSynthesis(2, 4), true);
+    assert.equal(shouldRefreshSynthesis(3, 4), true);
+    assert.equal(shouldRefreshSynthesis(4, 5), false);
+    assert.equal(shouldRefreshSynthesis(4, 8), true);
+    assert.equal(shouldRefreshSynthesis(7, 8), true);
+    assert.equal(shouldRefreshSynthesis(2, 3, true), true);
+  });
+});
+
+describe("Story Schema Contract & buildStoryObject", () => {
+  it("validates a complete Story produced by buildStoryObject() and rejects malformed stories", () => {
+    const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+    const rawGroup = [
+      {
+        id: "art-one-1",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        headline: "מכבי חיפה נערכת למחזור הליגה הקרוב",
+        excerpt: "הירוקים קיימו אימון מסכם לקראת המשחק.",
+        publishedAt: "11:30",
+        pubDateTimestamp: now - 30 * 60 * 1000,
+        originalUrl: "https://one.co.il/article/haifa-prep",
+        contentParagraphs: new Array(6).fill("פסקה מלאה מתוך הכתבה על ההכנות של הקבוצה למחזור הקרוב."),
+        wordCount: 560,
+        category: "israeli-football",
+        competitionBadge: "ליגת העל",
+        articleKind: "single_event",
+        entityKeys: ["football:men:maccabi_haifa"],
+        storyType: determineStoryType(
+          "מכבי חיפה נערכת למחזור הליגה הקרוב",
+          new Array(6).fill("פסקה מלאה מתוך הכתבה על ההכנות של הקבוצה למחזור הקרוב."),
+          560,
+          "he"
+        ),
+      },
+    ];
+
+    const story = buildStoryObject(rawGroup);
+    assert.equal(story.storyType, "story");
+    assert.equal(validateStoryContract(story).valid, true);
+
+    const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
+    const missingCheck = validateStoryContract(missingFields);
+    assert.equal(missingCheck.valid, false);
+    assert.ok(missingCheck.errors.length >= 3);
+
+    const corruptedHebrew = { ...story, headline: "שער של כオスונוס", summary: "ססאר אספיליקueta חתם" };
+    const scriptCheck = validateStoryContract(corruptedHebrew);
+    assert.equal(scriptCheck.valid, false);
+    assert.equal(scriptCheck.errors.length, 2);
+  });
+});
