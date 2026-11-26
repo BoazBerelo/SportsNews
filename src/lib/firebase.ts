@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { getFirestore, initializeFirestore, Firestore } from "firebase/firestore";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || "AIzaSyAf4Tc3sytJsCaolXQtTfvOY8LOcp_JjxY",
@@ -12,6 +12,14 @@ const firebaseConfig = {
 
 // Initialize Firebase App (singleton pattern)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const db = getFirestore(app);
 
+let db: Firestore;
+try {
+  // WHY: Auto-detecting long-polling prevents WebChannel stream hangs on strict proxies or mobile networks.
+  db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+} catch {
+  db = getFirestore(app);
+}
+
+export { db };
 export default app;

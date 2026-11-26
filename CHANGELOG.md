@@ -2,6 +2,15 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.3.0] - 2026-11-26 (`fix/engine-dehardcode-atomic-sync`)
+
+### Changed & Fixed
+- **Zero-Hardcoding Event Extraction (`src/scripts/engine/extractEvent.mjs`):** Removed all hardcoded team rosters (`CLUB_ENTITIES`), player tables (`PLAYER_EN_MAP`), and person/city aliases. `extractEventDeterministic()` now classifies strictly from generic structural sport/competition/scoreboard cues, while `extractArticleEventsWithGemini()` dynamically extracts `entityKeys`, `people`, `competitionBadge`, `category`, `isOffTopicOrBetting`, and English event fingerprints from article text.
+- **Shared Resilient Gemini Client (`src/scripts/engine/geminiClient.mjs`):** Unified `callGeminiJson()` across Extract (`12`/batch), Judge (`40`/batch), and Synthesize (`12`/batch) with jittered backoff retries on transient `429`/`503` errors, immediate skipping on `400`/`404`, and redacted warning logs (zero URLs or API keys logged).
+- **Parallel Ingestion & Atomic Firestore Mirror Sync (`src/scripts/fetchAndCluster.mjs`):** Parallelized all 14 RSS/scraper scans via `Promise.allSettled()`, skipped redundant `JSDOM`/`Readability` when `>= 120` words are already extracted, added `planFirestoreSyncDeletes()` to delete superseded same-version zombie duplicates on healthy runs (outage-guarded by `minFreshGuard`), and bumped `SCHEMA_VERSION = 9` / `EXTRACTION_VERSION = 4`.
+- **Instant CDN-First Startup & Non-Blocking Listener (`src/app/page.tsx`, `src/lib/firestoreService.ts`, `src/lib/firebase.ts`):** Added `getStoriesFromCdnFeed()` hydrating `/feeds/all.json` immediately on load, defensive `id`/`originalUrl` deduplication, `onError` + 6s failsafe loading timeout, `v9` localStorage cache key, and `experimentalAutoDetectLongPolling: true`.
+- **QA & Docs (`tests/`, `docs/ENGINE_ARCHITECTURE.md`):** Rebuilt Golden tests cleanly around zero-hardcoding structural extractors (`31` engine + `7` UI = `38/38` passing), added unit tests for `planFirestoreSyncDeletes()` and CDN-first startup guards, and updated architecture docs.
+
 ## [0.2.1] - 2026-11-26 (`fix/phase0-live-qa-fixes`)
 
 ### Fixed

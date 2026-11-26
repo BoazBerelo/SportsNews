@@ -215,3 +215,24 @@ describe("Hero Image Top-Bias Framing (No Head Cropping)", () => {
     assert.ok(modalSource.includes("object-cover object-top"));
   });
 });
+
+describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
+  it("hydrates from /feeds/all.json CDN with v9 cache and timeout/error loading guards", () => {
+    const pageSource = fs.readFileSync(path.join(ROOT_DIR, "src/app/page.tsx"), "utf8");
+    const serviceSource = fs.readFileSync(
+      path.join(ROOT_DIR, "src/lib/firestoreService.ts"),
+      "utf8"
+    );
+
+    assert.ok(pageSource.includes("getStoriesFromCdnFeed"));
+    assert.ok(pageSource.includes("sportpulse_cached_stories_v9"));
+    assert.ok(pageSource.includes("INITIAL_LOAD_TIMEOUT_MS"));
+    assert.ok(serviceSource.includes("export async function getStoriesFromCdnFeed"));
+    assert.ok(serviceSource.includes("onError?.(error)"));
+    assert.equal(
+      fs.existsSync(path.join(ROOT_DIR, "out/feeds/all.json")),
+      true,
+      "Expected out/feeds/all.json in static build output"
+    );
+  });
+});

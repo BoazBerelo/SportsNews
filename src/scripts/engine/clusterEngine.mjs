@@ -8,6 +8,7 @@
 
 import { getSourceMeta } from "./sourcesRegistry.mjs";
 import { canonicalizeEntityKeys } from "./extractEvent.mjs";
+import { callGeminiJson, DEFAULT_GEMINI_MODELS } from "./geminiClient.mjs";
 
 const FINGERPRINT_STOPWORDS = new Set([
   "with", "from", "that", "this", "what", "when", "where", "every", "word", "said",
@@ -127,9 +128,17 @@ function countSetOverlap(setA, setB) {
   return count;
 }
 
+function getPersonIds(article) {
+  return Array.isArray(article?.people) && article.people.length > 0
+    ? article.people
+    : Array.isArray(article?.playerIds)
+    ? article.playerIds
+    : [];
+}
+
 /**
  * Compute pair similarity using dense embeddings when available, or normalized
- * atomic-event fingerprint + entity/player overlap in offline/fallback mode.
+ * atomic-event fingerprint + entity/person overlap in offline/fallback mode.
  * @param {object} a
  * @param {object} b
  * @returns {{ score: number, mode: "embedding"|"fingerprint" }}
@@ -145,16 +154,16 @@ export function computePairSimilarity(a, b) {
   const dice =
     tokensA.size + tokensB.size > 0 ? (2 * overlap) / (tokensA.size + tokensB.size) : 0;
 
-  const playersA = new Set(a.playerIds || []);
-  const playersB = new Set(b.playerIds || []);
-  const sharedPlayers = countSetOverlap(playersA, playersB);
+  const peopleA = new Set(getPersonIds(a));
+  const peopleB = new Set(getPersonIds(b));
+  const sharedPeople = countSetOverlap(peopleA, peopleB);
 
   const entA = new Set(a.entityKeys || []);
   const entB = new Set(b.entityKeys || []);
   const sharedEntities = countSetOverlap(entA, entB);
 
   let boost = 0;
-  if (sharedPlayers >= 1) boost += 0.25;
+  if (sharedPeople >= 1) boost += 0.25;
   if (sharedEntities >= 2) boost += 0.25;
   else if (sharedEntities >= 1 && overlap >= 2) boost += 0.12;
 
@@ -196,34 +205,32 @@ export function findCandidatePairs(articles, threshold = 0.74) {
 export function judgePairDeterministic(a, b) {
   if (!canArticlesPotentiallyMerge(a, b)) return false;
 
-  const entA = new Set(a.entityKeys || []);
-  const entB = new Set(b.entityKeys || []);
+  const entA = new Set(canonicalizeEntityKeys(a.entityKeys || [], getPersonIds(a)));
+  const entB = new Set(canonicalizeEntityKeys(b.entityKeys || [], getPersonIds(b)));
   const sharedEntities = countSetOverlap(entA, entB);
 
-  const playersA = new Set(a.playerIds || []);
-  const playersB = new Set(b.playerIds || []);
-  const sharedPlayers = countSetOverlap(playersA, playersB);
+  const peopleA = new Set(getPersonIds(a));
+  const peopleB = new Set(getPersonIds(b));
+  const sharedPeople = countSetOverlap(peopleA, peopleB);
 
-  // Disjoint club entities with zero shared players are almost always different stories
+  // Disjoint club entities with zero shared people are almost always different stories
   // (e.g., Maccabi Haifa club training vs Israel NT coach candidate, or Avdija Blazers vs Wemby Spurs)
-  if (entA.size > 0 && entB.size > 0 && sharedEntities === 0 && sharedPlayers === 0) {
+  if (entA.size > 0 && entB.size > 0 && sharedEntities === 0 && sharedPeople === 0) {
     return false;
   }
 
-  // Explicitly block two distinct events on the same team that name different players (e.g. Savio injury vs Williams-Barnett debut)
-  if (playersA.size > 0 && playersB.size > 0 && sharedPlayers === 0) {
-    // Allow cross-player merge ONLY if sharing a team AND an explicit match-event action (like buzzer_beater in same game)
+  // Block two distinct events on the same team that name different players (e.g. Savio injury vs Williams-Barnett debut)
+  if (peopleA.size > 0 && peopleB.size > 0 && sharedPeople === 0) {
     const fpA = tokenizeFingerprint(a.eventFingerprintEn);
     const fpB = tokenizeFingerprint(b.eventFingerprintEn);
     const hasSharedMatchAction =
-      (fpA.has("buzzer_beater") && fpB.has("buzzer_beater")) ||
-      (sharedEntities >= 2);
+      (fpA.has("buzzer_beater") && fpB.has("buzzer_beater")) || sharedEntities >= 2;
     if (!hasSharedMatchAction) {
       return false;
     }
   }
 
-  if (sharedPlayers >= 1 && (sharedEntities >= 1 || a.category === b.category)) {
+  if (sharedPeople >= 1 && (sharedEntities >= 1 || a.category === b.category)) {
     return true;
   }
   if (sharedEntities >= 2) {
@@ -241,18 +248,22 @@ export function judgePairDeterministic(a, b) {
 
 /**
  * Ask Gemini a strict YES/NO question on shortlisted candidate pairs only.
- * Enforces deterministic hard gates on top of Gemini verdicts so roundups or
- * incompatible teams can never slip through.
+ * Enforces deterministic hard structural gates (`canArticlesPotentiallyMerge`) on top of Gemini
+ * verdicts without rejecting valid cross-outlet AI merges over partial entity tags.
  * @param {{ i: number, j: number, similarity: number }[]} pairs
  * @param {object[]} articles
  * @param {string} apiKey
- * @param {string[]} modelCascade
+ * @param {string[]} [modelCascade=DEFAULT_GEMINI_MODELS]
  * @returns {Promise<{ i: number, j: number }[]>}
  */
-export async function judgeCandidatePairsWithGemini(pairs, articles, apiKey, modelCascade) {
+export async function judgeCandidatePairsWithGemini(
+  pairs,
+  articles,
+  apiKey,
+  modelCascade = DEFAULT_GEMINI_MODELS
+) {
   if (!Array.isArray(pairs) || pairs.length === 0) return [];
 
-  // Pre-filter against hard structural invariants; process up to 80 pairs in chunks of 40 so valid merges are never dropped
   const shortlisted = pairs
     .filter((p) => canArticlesPotentiallyMerge(articles[p.i], articles[p.j]))
     .slice(0, 80);
@@ -261,38 +272,13 @@ export async function judgeCandidatePairsWithGemini(pairs, articles, apiKey, mod
     return shortlisted.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]));
   }
 
-  const acceptWithDeterministicGuard = (shortlistSlice, verdictMap) => {
-    const chunkAccepted = [];
-    for (let idx = 0; idx < shortlistSlice.length; idx++) {
-      const pair = shortlistSlice[idx];
-      const aiYes = verdictMap.has(idx)
-        ? verdictMap.get(idx)
-        : judgePairDeterministic(articles[pair.i], articles[pair.j]);
-
-      const entA = new Set(canonicalizeEntityKeys(articles[pair.i].entityKeys || []));
-      const entB = new Set(canonicalizeEntityKeys(articles[pair.j].entityKeys || []));
-      const plA = new Set(articles[pair.i].playerIds || []);
-      const plB = new Set(articles[pair.j].playerIds || []);
-      const totallyDisjointKnown =
-        entA.size > 0 &&
-        entB.size > 0 &&
-        countSetOverlap(entA, entB) === 0 &&
-        countSetOverlap(plA, plB) === 0;
-
-      if (aiYes && !totallyDisjointKnown && canArticlesPotentiallyMerge(articles[pair.i], articles[pair.j])) {
-        chunkAccepted.push(pair);
-      }
-    }
-    return chunkAccepted;
-  };
-
   const acceptedAll = [];
   const CHUNK_SIZE = 40;
 
   for (let start = 0; start < shortlisted.length; start += CHUNK_SIZE) {
     const slice = shortlisted.slice(start, start + CHUNK_SIZE);
     if (start > 0) {
-      await new Promise((r) => setTimeout(r, 800));
+      await new Promise((r) => setTimeout(r, 600));
     }
 
     const promptPairs = slice.map((p, pairId) => ({
@@ -310,58 +296,37 @@ export async function judgeCandidatePairsWithGemini(pairs, articles, apiKey, mod
     }));
 
     const prompt = `Strict Same-Event Judge for a sports aggregator.
-For each candidate pair decide "sameEvent": true ONLY if both articles report the EXACT SAME atomic real-world event (same single game, same post-game reaction/interview like Shaq greeting Avdija after his 33pt game, same specific signing/transfer, same press conference, same specific injury/player breakout).
+For each candidate pair decide "sameEvent": true ONLY if both articles report the EXACT SAME atomic real-world event (same single game, same post-game interview/viral moment from that game, same specific transfer, same press conference, same injury/breakout).
 Answer false when:
-- They cover two different matches on the same night (e.g., Avdija's Blazers game vs Wembanyama's Spurs game, or Deni Wolf's Nets vs Deni Avdija's Blazers)
+- They cover two different matches on the same night (e.g., Avdija's Blazers vs Wembanyama's Spurs, or Deni Wolf's Nets vs Avdija's Blazers)
 - One covers a coach's NEW club (e.g., Maccabi Haifa) and the other covers a national team (Israel NT)
 - They cover two distinct stories about the same club (e.g., player injury vs youth debut).
 
 Return ONLY JSON: { "verdicts": [ { "pairId": 0, "sameEvent": true } ] }
 Pairs: ${JSON.stringify(promptPairs)}`;
 
-    let sliceHandled = false;
-    for (const modelName of modelCascade) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 25000);
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-          {
-            method: "POST",
-            signal: ctrl.signal,
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { responseMimeType: "application/json", temperature: 0.05 },
-            }),
-          }
-        );
-        if (!res.ok) {
-          console.warn(`  Judge model fallback (${modelName}): HTTP ${res.status}`);
-          continue;
+    const res = await callGeminiJson({
+      prompt,
+      apiKey,
+      modelCascade,
+      timeoutMs: 22000,
+      temperature: 0.05,
+      label: "Judge",
+    });
+
+    if (res.ok && Array.isArray(res.data?.verdicts)) {
+      const verdictMap = new Map(res.data.verdicts.map((v) => [v.pairId, Boolean(v.sameEvent)]));
+      for (let idx = 0; idx < slice.length; idx++) {
+        const pair = slice[idx];
+        const aiYes = verdictMap.has(idx)
+          ? verdictMap.get(idx)
+          : judgePairDeterministic(articles[pair.i], articles[pair.j]);
+
+        if (aiYes && canArticlesPotentiallyMerge(articles[pair.i], articles[pair.j])) {
+          acceptedAll.push(pair);
         }
-
-        const data = await res.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!rawText) continue;
-
-        const parsed = JSON.parse(
-          rawText.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim()
-        );
-        if (!Array.isArray(parsed?.verdicts)) continue;
-
-        const verdictMap = new Map(parsed.verdicts.map((v) => [v.pairId, Boolean(v.sameEvent)]));
-        acceptedAll.push(...acceptWithDeterministicGuard(slice, verdictMap));
-        sliceHandled = true;
-        break;
-      } catch {
-        // Cascade to next model
-      } finally {
-        clearTimeout(timer);
       }
-    }
-
-    if (!sliceHandled) {
+    } else {
       acceptedAll.push(
         ...slice.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]))
       );
