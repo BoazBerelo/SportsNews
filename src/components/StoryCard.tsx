@@ -59,7 +59,6 @@ export const StoryCard: React.FC<StoryCardProps> = ({
   const currentArticle = story.articles[selectedSourceIndex] || story.articles[0];
   const isMultiSource = story.articles.length > 1;
   const indepCount = story.independentSourceCount || story.articles.length;
-  const hasTier1Source = story.articles.some((a) => a.sourceTier === "tier1");
   const hasPaywalledSource = story.articles.some((a) => a.isPaywalled === true);
   const isMasked = spoilerMasked && !spoilerRevealed;
   const wordCount = currentArticle?.wordCount || story.wordCount;
@@ -136,20 +135,12 @@ export const StoryCard: React.FC<StoryCardProps> = ({
           </div>
         </div>
 
-        {/* Bottom-right Factual Multi-Source / Tier 1 Consensus Pill */}
+        {/* Bottom-right Factual Multi-Source Consensus Pill */}
         <div className="absolute bottom-3 right-3 left-3 flex items-center justify-between gap-2">
           {indepCount >= 2 ? (
             <div className="inline-flex items-center gap-1.5 bg-slate-950/85 backdrop-blur-md text-emerald-300 px-2.5 py-1 rounded-full border border-emerald-400/35 text-[11px] font-semibold">
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>
-                {hasTier1Source ? "Tier 1 • " : ""}
-                אומת ב-{indepCount} מקורות
-              </span>
-            </div>
-          ) : hasTier1Source ? (
-            <div className="inline-flex items-center gap-1 bg-slate-950/80 backdrop-blur-md text-slate-200 px-2.5 py-0.5 rounded-full border border-white/15 text-[10px] font-semibold">
-              <ShieldCheck className="w-3 h-3 text-emerald-400" />
-              <span>Tier 1</span>
+              <span>אומת ב-{indepCount} מקורות</span>
             </div>
           ) : (
             <span />

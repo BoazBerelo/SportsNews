@@ -236,7 +236,7 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
     );
 
     assert.ok(pageSource.includes("getStoriesFromCdnFeed"));
-    assert.ok(pageSource.includes("sportpulse_cached_stories_v9"));
+    assert.ok(pageSource.includes("sportpulse_cached_stories_v10"));
     assert.ok(pageSource.includes("INITIAL_LOAD_TIMEOUT_MS"));
     assert.ok(serviceSource.includes("export async function getStoriesFromCdnFeed"));
     assert.ok(serviceSource.includes("onError?.(error)"));
@@ -409,12 +409,13 @@ describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-
     );
   });
 
-  it("contains required Phase 1 Dual-Theme, Onboarding Skip, TL;DR, and Report UI contracts", () => {
+  it("contains required Phase 1 Dual-Theme, Onboarding iOS Safe Layout, TL;DR, Zero Tier-1, and Report UI contracts", () => {
     const onboardingSrc = fs.readFileSync(
       path.join(ROOT_DIR, "src/components/OnboardingOverlay.tsx"),
       "utf8"
     );
     const headerSrc = fs.readFileSync(path.join(ROOT_DIR, "src/components/Header.tsx"), "utf8");
+    const cardSrc = fs.readFileSync(path.join(ROOT_DIR, "src/components/StoryCard.tsx"), "utf8");
     const modalSrc = fs.readFileSync(
       path.join(ROOT_DIR, "src/components/StoryDetailModal.tsx"),
       "utf8"
@@ -422,6 +423,12 @@ describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-
 
     assert.ok(onboardingSrc.includes("דלג"));
     assert.ok(onboardingSrc.includes("מעקב חופשי"));
+    assert.ok(onboardingSrc.includes("h-[100dvh]"));
+    assert.ok(onboardingSrc.includes("safe-area-inset-top"));
+    assert.ok(onboardingSrc.includes("safe-area-inset-bottom"));
+    assert.equal(onboardingSrc.includes("fixed bottom-0"), false);
+    assert.equal(cardSrc.includes("Tier 1"), false);
+    assert.equal(modalSrc.includes("Tier 1"), false);
     assert.ok(headerSrc.includes("החלף מצב תצוגה"));
     assert.ok(modalSrc.includes("השורה התחתונה (TL;DR)"));
     assert.ok(modalSrc.includes("דווח על טעות באיחוד/תגית"));

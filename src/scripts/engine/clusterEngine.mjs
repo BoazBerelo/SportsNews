@@ -7,7 +7,10 @@
  */
 
 import { getSourceMeta } from "./sourcesRegistry.mjs";
-import { canonicalizeEntityKeys } from "./extractEvent.mjs";
+import {
+  canonicalizeEntityKeys,
+  extractNormalizedContentTokens,
+} from "./extractEvent.mjs";
 import { callGeminiJson, DEFAULT_GEMINI_MODELS } from "./geminiClient.mjs";
 
 const FINGERPRINT_STOPWORDS = new Set([
@@ -86,9 +89,13 @@ export async function computeEmbeddingsWithGemini(texts, apiKey) {
   return results;
 }
 
+const FINANCIAL_OFFPITCH_RX =
+  /(?:בונוס|כספי|חוזה|שכר|גירעון|מיליון|דולר|\bbonus\b|\bsalary\b|\bcontract\b|\bdeficit\b)/i;
+
 /**
  * Hard structural gate enforced before any vector comparison or AI judging.
  * WHY: Guarantees that nightly roundups, cross-sport collisions, Men vs Women teams,
+ * off-pitch bonus/contract stories vs game recaps, disjoint extracted clubs/players,
  * or articles > 36h apart can NEVER be merged regardless of headline wording.
  * @param {object} a
  * @param {object} b
@@ -102,6 +109,24 @@ export function canArticlesPotentiallyMerge(a, b) {
   if ((a.sport || "football") !== (b.sport || "football")) return false;
   if ((a.gender || "men") !== (b.gender || "men")) return false;
 
+  // WHY: Prevent off-pitch financial/bonus/contract articles from merging into
+  // on-pitch game recaps even when both reference the same club/player/competition.
+  if (FINANCIAL_OFFPITCH_RX.test(a.headline || "") !== FINANCIAL_OFFPITCH_RX.test(b.headline || "")) {
+    return false;
+  }
+
+  // WHY: When both articles have extracted clubs or people, zero overlap proves they cover
+  // distinct teams/actors (blocks same-night NBA Cup cross-game collisions like Lakers vs Blazers).
+  const entA = new Set(a.entityKeys || []);
+  const entB = new Set(b.entityKeys || []);
+  const peopleA = new Set(getPersonIds(a));
+  const peopleB = new Set(getPersonIds(b));
+  if ((entA.size > 0 || peopleA.size > 0) && (entB.size > 0 || peopleB.size > 0)) {
+    if (countSetOverlap(entA, entB) === 0 && countSetOverlap(peopleA, peopleB) === 0) {
+      return false;
+    }
+  }
+
   const tsA = a.pubDateTimestamp || 0;
   const tsB = b.pubDateTimestamp || 0;
   if (tsA > 0 && tsB > 0 && Math.abs(tsA - tsB) > 36 * 3600 * 1000) {
@@ -111,13 +136,8 @@ export function canArticlesPotentiallyMerge(a, b) {
 }
 
 function tokenizeFingerprint(fp = "") {
-  return new Set(
-    String(fp)
-      .toLowerCase()
-      .replace(/[^a-z0-9_\-\s]/g, " ")
-      .split(/\s+/)
-      .filter((t) => t.length >= 3 && !FINGERPRINT_STOPWORDS.has(t))
-  );
+  const tokens = extractNormalizedContentTokens(fp).filter((t) => !FINGERPRINT_STOPWORDS.has(t));
+  return new Set(tokens);
 }
 
 function countSetOverlap(setA, setB) {
@@ -182,8 +202,8 @@ export function findCandidatePairs(articles, threshold = 0.74) {
     for (let j = i + 1; j < articles.length; j++) {
       if (!canArticlesPotentiallyMerge(articles[i], articles[j])) continue;
       const { score, mode } = computePairSimilarity(articles[i], articles[j]);
-      // Scale threshold cleanly when running offline fingerprint mode without dense embeddings
-      const effectiveThreshold = mode === "embedding" ? threshold : Math.min(0.38, threshold * 0.52);
+      // Scale threshold cleanly when running offline multilingual fingerprint mode without dense embeddings
+      const effectiveThreshold = mode === "embedding" ? threshold : Math.min(0.32, threshold * 0.48);
       if (score >= effectiveThreshold) {
         candidates.push({ i, j, similarity: Number(score.toFixed(4)) });
       }
@@ -243,13 +263,51 @@ export function judgePairDeterministic(a, b) {
   const dice = fpA.size + fpB.size > 0 ? (2 * overlap) / (fpA.size + fpB.size) : 0;
 
   if (sharedEntities >= 1 && overlap >= 2) return true;
+  if (entA.size === 0 && entB.size === 0) {
+    // WHY: Unextracted multilingual offline mode relies cleanly on shared morphologically normalized tokens
+    return overlap >= 3 || (overlap >= 2 && dice >= 0.34);
+  }
   return overlap >= 3 && dice >= 0.45;
 }
 
 /**
+ * Map raw Gemini pairwise Judge verdicts onto candidate pairs strictly by immutable
+ * `"${idA}::${idB}"` pair keys, re-enforcing `canArticlesPotentiallyMerge`.
+ * WHY: Prevents JSON ordering or `pairId` off-by-one hallucinations from merging unrelated pairs.
+ * @param {object[]} verdicts
+ * @param {{ i: number, j: number, similarity: number }[]} slice
+ * @param {object[]} articles
+ * @returns {{ i: number, j: number, similarity: number }[]}
+ */
+export function mapJudgeVerdicts(verdicts, slice, articles) {
+  if (!Array.isArray(slice) || slice.length === 0) return [];
+  const verdictByKey = new Map();
+  if (Array.isArray(verdicts)) {
+    for (const v of verdicts) {
+      const key = typeof v?.pairKey === "string" ? v.pairKey.trim() : "";
+      if (key) verdictByKey.set(key, Boolean(v.sameEvent));
+    }
+  }
+
+  const accepted = [];
+  for (const pair of slice) {
+    const a = articles[pair.i];
+    const b = articles[pair.j];
+    const pairKey = `${a?.id || ""}::${b?.id || ""}`;
+    const aiYes = verdictByKey.has(pairKey)
+      ? verdictByKey.get(pairKey)
+      : judgePairDeterministic(a, b);
+    if (aiYes && canArticlesPotentiallyMerge(a, b)) {
+      accepted.push(pair);
+    }
+  }
+  return accepted;
+}
+
+/**
  * Ask Gemini a strict YES/NO question on shortlisted candidate pairs only.
- * Enforces deterministic hard structural gates (`canArticlesPotentiallyMerge`) on top of Gemini
- * verdicts without rejecting valid cross-outlet AI merges over partial entity tags.
+ * Keys pairs by immutable `${idA}::${idB}` `pairKey` and enforces deterministic structural
+ * gates (`canArticlesPotentiallyMerge`) on top of Gemini verdicts.
  * @param {{ i: number, j: number, similarity: number }[]} pairs
  * @param {object[]} articles
  * @param {string} apiKey
@@ -266,14 +324,14 @@ export async function judgeCandidatePairsWithGemini(
 
   const shortlisted = pairs
     .filter((p) => canArticlesPotentiallyMerge(articles[p.i], articles[p.j]))
-    .slice(0, 80);
+    .slice(0, 120);
 
   if (!apiKey || shortlisted.length === 0) {
     return shortlisted.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]));
   }
 
   const acceptedAll = [];
-  const CHUNK_SIZE = 40;
+  const CHUNK_SIZE = 20;
 
   for (let start = 0; start < shortlisted.length; start += CHUNK_SIZE) {
     const slice = shortlisted.slice(start, start + CHUNK_SIZE);
@@ -281,28 +339,42 @@ export async function judgeCandidatePairsWithGemini(
       await new Promise((r) => setTimeout(r, 600));
     }
 
-    const promptPairs = slice.map((p, pairId) => ({
-      pairId,
+    const promptPairs = slice.map((p) => ({
+      pairKey: `${articles[p.i].id}::${articles[p.j].id}`,
       a: {
         cat: articles[p.i].category,
+        kind: articles[p.i].articleKind,
+        ent: articles[p.i].entityKeys || [],
+        people: getPersonIds(articles[p.i]),
         head: articles[p.i].headline,
         fp: articles[p.i].eventFingerprintEn,
       },
       b: {
         cat: articles[p.j].category,
+        kind: articles[p.j].articleKind,
+        ent: articles[p.j].entityKeys || [],
+        people: getPersonIds(articles[p.j]),
         head: articles[p.j].headline,
         fp: articles[p.j].eventFingerprintEn,
       },
     }));
 
     const prompt = `Strict Same-Event Judge for a sports aggregator.
-For each candidate pair decide "sameEvent": true ONLY if both articles report the EXACT SAME atomic real-world event (same single game, same post-game interview/viral moment from that game, same specific transfer, same press conference, same injury/breakout).
+Copy "pairKey" VERBATIM from each input pair (never renumber, truncate, or invent keys).
+For each candidate pair decide "sameEvent": true when both articles cover the EXACT SAME real-world event or direct reactions/angles of that same event:
+- Same single match (including different recaps or match-specific controversy)
+- Same off-pitch fan clash or travel incident (e.g. airport clashes around the same tie)
+- Same player bonus/contract milestone or post-game viral interview
+- Multiple previews of the same coach's debut at the same club.
+
 Answer false when:
 - They cover two different matches on the same night (e.g., Avdija's Blazers vs Wembanyama's Spurs, or Deni Wolf's Nets vs Avdija's Blazers)
+- A player's game performance recap vs a separate financial bonus announcement story (unless both are primarily about the bonus)
 - One covers a coach's NEW club (e.g., Maccabi Haifa) and the other covers a national team (Israel NT)
-- They cover two distinct stories about the same club (e.g., player injury vs youth debut).
+- A match result/post-match coach reaction vs a separate player transfer/sale negotiation between the same two clubs, or a player injury news item vs a coach's pre-match debut preview
+- They cover two distinct unrelated stories about the same club (e.g., player injury vs youth debut).
 
-Return ONLY JSON: { "verdicts": [ { "pairId": 0, "sameEvent": true } ] }
+Return ONLY JSON: { "verdicts": [ { "pairKey": "<exact pairKey>", "sameEvent": true } ] }
 Pairs: ${JSON.stringify(promptPairs)}`;
 
     const res = await callGeminiJson({
@@ -315,17 +387,7 @@ Pairs: ${JSON.stringify(promptPairs)}`;
     });
 
     if (res.ok && Array.isArray(res.data?.verdicts)) {
-      const verdictMap = new Map(res.data.verdicts.map((v) => [v.pairId, Boolean(v.sameEvent)]));
-      for (let idx = 0; idx < slice.length; idx++) {
-        const pair = slice[idx];
-        const aiYes = verdictMap.has(idx)
-          ? verdictMap.get(idx)
-          : judgePairDeterministic(articles[pair.i], articles[pair.j]);
-
-        if (aiYes && canArticlesPotentiallyMerge(articles[pair.i], articles[pair.j])) {
-          acceptedAll.push(pair);
-        }
-      }
+      acceptedAll.push(...mapJudgeVerdicts(res.data.verdicts, slice, articles));
     } else {
       acceptedAll.push(
         ...slice.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]))

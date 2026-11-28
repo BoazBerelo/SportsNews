@@ -83,8 +83,8 @@ const firebaseConfig = {
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
-const SCHEMA_VERSION = 9;
-const EXTRACTION_VERSION = 4;
+const SCHEMA_VERSION = 10;
+const EXTRACTION_VERSION = 6;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -518,7 +518,7 @@ export function determineStoryType(headline, paragraphs, wordCount, sourceLang) 
 }
 
 /**
- * Assemble a canonical Story document compliant with the v7 Data Contract.
+ * Assemble a canonical Story document compliant with the Story Data Contract.
  * @param {object[]} rawGroup
  * @returns {object}
  */
@@ -734,6 +734,11 @@ export async function run() {
 
   const now = Date.now();
   console.log("=== SportPulse Phase 0 Incremental Engine (Extract -> Embed -> Judge) ===");
+  if (!GEMINI_API_KEY) {
+    console.warn(
+      "⚠️  WARNING: GEMINI_API_KEY is not set — running multilingual offline clustering fallback; configure GEMINI_API_KEY in GitHub Secrets for full AI extraction & Hebrew synthesis."
+    );
+  }
 
   // Initialize Firestore with long-polling so Node.js gRPC streams cannot stall on ECONNRESET
   const db = initializeFirestore(app, { experimentalForceLongPolling: true });
@@ -1111,7 +1116,7 @@ export async function run() {
         contentParagraphs: (art.contentParagraphs || []).slice(0, 12),
         extractionVersion: EXTRACTION_VERSION,
         isOffTopicOrBetting: Boolean(aiExt?.isOffTopicOrBetting),
-        aiStatus: pendingIds.has(art.id) ? "pending_ai" : "done",
+        aiStatus: extractedById.has(art.id) ? "done" : "pending_ai",
         extraction: {
           articleKind: art.articleKind,
           sport: art.sport,
@@ -1140,7 +1145,7 @@ export async function run() {
     if (embeddings[i]) validArticles[i].embedding = embeddings[i];
   }
 
-  const candidatePairs = findCandidatePairs(validArticles, 0.74);
+  const candidatePairs = findCandidatePairs(validArticles, 0.68);
   const verifiedPairs = await judgeCandidatePairsWithGemini(
     candidatePairs,
     validArticles,
