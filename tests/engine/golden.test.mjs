@@ -10,14 +10,19 @@ import assert from "node:assert/strict";
 
 import {
   extractEventDeterministic,
+  extractArticleEventsWithGemini,
+  extractNormalizedContentTokens,
   detectArticleKind,
   detectExplicitCompetitionBadge,
   canonicalizeEntityKeys,
+  mapExtractionBatchItems,
 } from "../../src/scripts/engine/extractEvent.mjs";
 import {
+  canArticlesPotentiallyMerge,
   findCandidatePairs,
   judgePairDeterministic,
   clusterExtractedArticles,
+  mapJudgeVerdicts,
 } from "../../src/scripts/engine/clusterEngine.mjs";
 import { isOffTopicOrPromo } from "../../src/scripts/engine/validators.mjs";
 
@@ -737,6 +742,136 @@ describe("Golden Test Suite — MUST NOT MERGE & Off-Topic Guardrails", () => {
     assert.equal(rejected, true);
   });
 
+  it("marks every article in pendingIds when GEMINI_API_KEY is missing (prevents permanent empty-entity poisoning)", async () => {
+    const sample = [
+      { id: "a1", headline: "טוטנהאם נגד סנדרלנד", sourceLang: "he" },
+      { id: "a2", headline: "דני אבדיה הצטיין בפורטלנד", sourceLang: "he" },
+    ];
+    const { extractedById, pendingIds } = await extractArticleEventsWithGemini(sample, "");
+    assert.equal(extractedById.size, 0);
+    assert.equal(pendingIds.has("a1"), true);
+    assert.equal(pendingIds.has("a2"), true);
+  });
+
+  it("clusters unextracted Hebrew news dynamically without hardcoded teams (Avdija, Batumi, Ben Shimon, Messi)", () => {
+    const offlineOnly = (articles) => {
+      const extracted = articles.map((raw) => ({
+        pubDateTimestamp: NOW - 20 * 60 * 1000,
+        wordCount: 300,
+        excerpt: "",
+        ...raw,
+        ...extractEventDeterministic(raw),
+      }));
+      const candidates = findCandidatePairs(extracted, 0.68);
+      const verifiedPairs = candidates.filter((p) =>
+        judgePairDeterministic(extracted[p.i], extracted[p.j])
+      );
+      return clusterExtractedArticles(extracted, verifiedPairs);
+    };
+
+    // 1. Batumi airport clashes between Be'er Sheva and Besiktas fans (3+ outlets)
+    const batumiClusters = offlineOnly([
+      {
+        id: "batumi-1",
+        sourceId: "walla",
+        headline: "צפו: עימותים בין נוסעים ישראלים לטורקים בבטומי",
+        excerpt: "אוהדי הפועל ב\"ש ובשיקטאש התעמתו בשדה התעופה בבאטומי.",
+      },
+      {
+        id: "batumi-2",
+        sourceId: "one",
+        headline: "צפו: מהומה בשדה בבאטומי בין אוהדי ב\"ש לבשיקטאש",
+        excerpt: "עימותים קשים בשדה התעופה בבאטומי בין אוהדי הפועל ב\"ש לבשיקטאש.",
+      },
+      {
+        id: "batumi-3",
+        sourceId: "sport5",
+        headline: "צפו: עימותים בין אוהדי ב\"ש לבשיקטאש בשדה יומיים אחרי המשחק",
+        excerpt: "עימותים בנמל התעופה בבאטומי בין אוהדי הפועל באר שבע לבשיקטאש.",
+      },
+      {
+        id: "batumi-4",
+        sourceId: "ynet",
+        headline: "מהומה בנמל התעופה בבאטומי: אוהדי בשיקטאש התנכלו לאוהדי ב\"ש",
+        excerpt: "אוהדי בשיקטאש התעמתו בשדה התעופה בבאטומי.",
+      },
+    ]);
+    assert.equal(batumiClusters.length, 1);
+    assert.equal(batumiClusters[0].length, 4);
+
+    // 2. Ran Ben Shimon Maccabi Haifa debut
+    const haifaClusters = offlineOnly([
+      {
+        id: "haifa-1",
+        sourceId: "ynet",
+        headline: "רן בן שמעון מוכן לבכורה במכבי חיפה: \"בפתח של שבוע חשוב\"",
+        excerpt: "מאמן מכבי חיפה מדבר לקראת משחק הבכורה.",
+      },
+      {
+        id: "haifa-2",
+        sourceId: "one",
+        headline: "איך תיראה הבכורה של רן בן שמעון במכבי חיפה?",
+        excerpt: "המאמן רן בן שמעון יעמוד לראשונה על הקווים במכבי חיפה.",
+      },
+    ]);
+    assert.equal(haifaClusters.length, 1);
+    assert.equal(haifaClusters[0].length, 2);
+
+    // 3. Deni Avdija game cluster + Deni Avdija bonus cluster stay cleanly grouped (4 articles -> 2 clusters)
+    const avdijaClusters = offlineOnly([
+      {
+        id: "av-game-1",
+        sourceId: "sport5",
+        feedHint: "general",
+        headline: "אבדיה בלט בניצחון פורטלנד על הווריורס בדרך לרבע גמר גביע ה-NBA",
+        excerpt: "דני אבדיה קלע 26 נקודות והוביל את פורטלנד לרבע גמר גביע ה-NBA.",
+      },
+      {
+        id: "av-game-2",
+        sourceId: "ynet",
+        feedHint: "general",
+        headline: "26 נקודות לדני אבדיה, פורטלנד ניצחה ועלתה לרבע גמר גביע ה-NBA",
+        excerpt: "אבדיה הוביל את פורטלנד בניצחון על גולדן סטייט ווריורס בדרך לרבע הגמר.",
+      },
+      {
+        id: "av-bonus-1",
+        sourceId: "sport5",
+        feedHint: "general",
+        headline: "בעקבות ההעפלה: הבונוס הכספי הענק שקיבל דני אבדיה ב-NBA",
+        excerpt: "דני אבדיה הרוויח בונוס כספי משמעותי בגביע ה-NBA.",
+      },
+      {
+        id: "av-bonus-2",
+        sourceId: "ynet",
+        feedHint: "general",
+        headline: "רבע הגמר הוא רק ההתחלה: הבונוס הענק שמחכה לדני אבדיה בגביע ה-NBA",
+        excerpt: "דני אבדיה זכה לבונוס כספי על העלייה בגביע ה-NBA.",
+      },
+    ]);
+    assert.equal(avdijaClusters.length, 2);
+    assert.equal(avdijaClusters[0].length, 2);
+    assert.equal(avdijaClusters[1].length, 2);
+
+    // 4. Messi + Inter Miami MLS playoff elimination
+    const messiClusters = offlineOnly([
+      {
+        id: "messi-mls-1",
+        sourceId: "one",
+        headline: "מסי סיים את 2026: אינטר מיאמי הודחה מפלייאוף ה-MLS",
+        excerpt: "ליאו מסי ואינטר מיאמי סיימו את העונה בפלייאוף.",
+      },
+      {
+        id: "messi-mls-2",
+        sourceId: "ynet",
+        headline: "האלופה בחוץ: מסי ואינטר מיאמי הודחו מפלייאוף ה-MLS",
+        excerpt: "אינטר מיאמי של ליאו מסי הודחה מהפלייאוף.",
+      },
+    ]);
+    assert.equal(messiClusters.length, 1);
+    assert.equal(messiClusters[0].length, 2);
+    assert.ok(extractNormalizedContentTokens("בבאטומי").includes("באטומי"));
+  });
+
   it("rejects Israeli betting odds promos such as Hapoel Beer Sheva vs Besiktas odds", () => {
     const rejected = isOffTopicOrPromo(
       "https://www.one.co.il/Article/539899.html",
@@ -744,5 +879,136 @@ describe("Golden Test Suite — MUST NOT MERGE & Off-Topic Guardrails", () => {
       220
     );
     assert.equal(rejected, true);
+  });
+
+  it("blocks disjoint-club NBA Cup merges (Lakers vs Avdija) and extracted bonus vs game merges", () => {
+    const avdijaGame = prepareArticle({
+      id: "extracted-av-game",
+      sourceId: "sport5",
+      feedHint: "nba",
+      headline: "אבדיה בלט בניצחון על הווריירס בדרך לרבע",
+      extracted: {
+        sport: "basketball",
+        category: "nba",
+        articleKind: "single_event",
+        entityKeys: ["basketball:men:portland_trail_blazers", "basketball:men:golden_state_warriors"],
+        people: ["deni_avdija"],
+        eventFingerprintEn: "Deni Avdija leads Portland Trail Blazers past Golden State Warriors in NBA Cup",
+      },
+    });
+    const lakersSpurs = prepareArticle({
+      id: "extracted-lakers-spurs",
+      sourceId: "espn",
+      feedHint: "nba",
+      headline: "The Lakers just got an important playoff lesson from the Spurs",
+      extracted: {
+        sport: "basketball",
+        category: "nba",
+        articleKind: "single_event",
+        entityKeys: ["basketball:men:los_angeles_lakers", "basketball:men:san_antonio_spurs"],
+        people: ["luka_doncic", "victor_wembanyama"],
+        eventFingerprintEn: "Spurs defeat Lakers and Luka Doncic in NBA Cup matchup",
+      },
+    });
+    const avdijaBonus = prepareArticle({
+      id: "extracted-av-bonus",
+      sourceId: "ynet",
+      feedHint: "nba",
+      headline: "רבע הגמר הוא רק ההתחלה: הבונוס הענק שמחכה לדני אבדיה",
+      extracted: {
+        sport: "basketball",
+        category: "nba",
+        articleKind: "feature_opinion",
+        entityKeys: ["basketball:men:portland_trail_blazers"],
+        people: ["deni_avdija"],
+        eventFingerprintEn: "Financial bonus awaiting Deni Avdija and Portland in NBA Cup quarterfinals",
+      },
+    });
+
+    assert.equal(canArticlesPotentiallyMerge(avdijaGame, lakersSpurs), false);
+    assert.equal(canArticlesPotentiallyMerge(avdijaGame, avdijaBonus), false);
+  });
+
+  it("maps out-of-order Gemini extractions strictly by immutable string id without drifting onto neighbors", () => {
+    const batch = [
+      { id: "art-tottenham-1" },
+      { id: "art-haifa-2" },
+    ];
+    const items = [
+      {
+        id: "art-haifa-2",
+        sport: "football",
+        category: "israeli-football",
+        entityKeys: ["football:men:maccabi_haifa"],
+        people: ["ran_ben_shimon"],
+        eventFingerprintEn: "Ran Ben Shimon debut at Maccabi Haifa",
+      },
+      {
+        id: "hallucinated-999",
+        sport: "football",
+        category: "global-stories",
+        entityKeys: ["football:men:real_madrid"],
+        people: [],
+        eventFingerprintEn: "Should never attach to Tottenham",
+      },
+    ];
+
+    const { extractedById, pendingIds } = mapExtractionBatchItems(items, batch);
+    assert.equal(extractedById.has("art-haifa-2"), true);
+    assert.equal(extractedById.get("art-haifa-2").people[0], "ran_ben_shimon");
+    assert.equal(extractedById.has("art-tottenham-1"), false);
+    assert.equal(pendingIds.has("art-tottenham-1"), true);
+    assert.equal(extractedById.size, 1);
+  });
+
+  it("maps Judge verdicts strictly by immutable pairKey without index drift", () => {
+    const articles = [
+      prepareArticle({
+        id: "art-a",
+        sourceId: "one",
+        headline: "בני סכנין נגד מכבי חיפה: בכורה לבן שמעון",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:maccabi_haifa", "football:men:bnei_sakhnin"],
+          people: ["ran_ben_shimon"],
+        },
+      }),
+      prepareArticle({
+        id: "art-b",
+        sourceId: "ynet",
+        headline: "מכבי חיפה מתכוננת לסכנין עם רן בן שמעון",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:maccabi_haifa", "football:men:bnei_sakhnin"],
+          people: ["ran_ben_shimon"],
+        },
+      }),
+      prepareArticle({
+        id: "art-c",
+        sourceId: "sport5",
+        headline: "ברוניניו נפצע באימון מכבי חיפה",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:maccabi_haifa"],
+          people: ["baroninho"],
+        },
+      }),
+    ];
+    const slice = [
+      { i: 0, j: 1, similarity: 0.9 },
+      { i: 0, j: 2, similarity: 0.8 },
+    ];
+    // Swapped order + explicit false verdict for unrelated injury story
+    const verdicts = [
+      { pairKey: "art-a::art-c", sameEvent: false },
+      { pairKey: "art-a::art-b", sameEvent: true },
+    ];
+
+    const accepted = mapJudgeVerdicts(verdicts, slice, articles);
+    assert.equal(accepted.length, 1);
+    assert.deepEqual({ i: accepted[0].i, j: accepted[0].j }, { i: 0, j: 1 });
   });
 });

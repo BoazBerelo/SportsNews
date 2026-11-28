@@ -2,6 +2,17 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.4.1] - 2026-11-28 (`fix/ios-onboarding-and-clustering`)
+
+### Fixed
+- **iOS Safari Onboarding Layout (`src/components/OnboardingOverlay.tsx`)**: Refactored the overlay into a non-scrolling `h-[100dvh]` flex column with `env(safe-area-inset-top)` header, `flex-1 min-h-0 overflow-y-auto` body, and `env(safe-area-inset-bottom)` footer CTA, eliminating the nested `fixed bottom-0` inside a blurred container that trapped the CTA mid-screen on iOS Safari.
+- **Unnecessary "Tier 1" Badges (`src/components/StoryCard.tsx`, `src/components/StoryDetailModal.tsx`)**: Removed `"Tier 1"` and generic `"מקור ספורט"` pills from cards and the reader modal while keeping source verification (`אומת ב-... מקורות`) and paywall (`🔒 למנויים`) indicators.
+- **`pending_ai` Poisoning & Offline Hebrew Clustering (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/clusterEngine.mjs`, `src/scripts/fetchAndCluster.mjs`)**:
+  - Fixed `extractArticleEventsWithGemini()` returning an empty `pendingIds` when `!apiKey`, which previously caused `fetchAndCluster.mjs` to mark unextracted Firestore `raw_articles` as `aiStatus: "done"` with empty entities.
+  - Added zero-hardcoding `extractNormalizedContentTokens()` preserving Hebrew and Latin tokens with morphological prefix normalization for offline `extractEventDeterministic()` and `tokenizeFingerprint()`.
+  - Lowered offline candidate similarity floor (`Math.min(0.32, threshold * 0.48)`), keyed Gemini extraction batches by immutable string `id` (`BATCH_SIZE = 8`, `mapExtractionBatchItems`) and Judge verdicts by immutable `pairKey` (`CHUNK_SIZE = 20`, `mapJudgeVerdicts`) to eliminate cross-article batch index drift, and enforced universal `canArticlesPotentiallyMerge()` guards (rejecting disjoint extracted clubs/people and separating `FINANCIAL_OFFPITCH_RX` bonus/contract stories from game recaps).
+  - Bumped `SCHEMA_VERSION = 10`, `EXTRACTION_VERSION = 6`, and client `STORIES_CACHE_KEY` to `sportpulse_cached_stories_v10`.
+
 ## [0.4.0] - 2026-11-28 (`feat/phase1-liquid-glass-onboarding`)
 
 ### Added & Redesigned (Phase 1 — Liquid Glass Bento Dual-Theme & Personalization)

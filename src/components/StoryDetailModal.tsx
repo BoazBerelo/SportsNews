@@ -145,11 +145,10 @@ export const StoryDetailModal: React.FC<StoryDetailModalProps> = ({
     setShowReportMenu(false);
   };
 
-  const renderTierLabel = (art: SourceArticle) => {
+  const renderTierLabel = (art: SourceArticle): string | null => {
     if (art.isPaywalled) return "🔒 מקור למנויים";
     if (art.sourceTier === "opinion") return "טור דעה / פרשנות";
-    if (art.sourceTier === "tier1") return "Tier 1";
-    return "מקור ספורט";
+    return null;
   };
 
   return (
@@ -333,9 +332,11 @@ export const StoryDetailModal: React.FC<StoryDetailModalProps> = ({
                 >
                   {currentArticle.sourceName}
                 </span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--verified-bg)] text-[var(--verified)]">
-                  {renderTierLabel(currentArticle)}
-                </span>
+                {renderTierLabel(currentArticle) && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--verified-bg)] text-[var(--verified)]">
+                    {renderTierLabel(currentArticle)}
+                  </span>
+                )}
                 {currentArticle.author && <span>• כתב: {currentArticle.author}</span>}
               </div>
 

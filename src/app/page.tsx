@@ -29,7 +29,7 @@ import {
 } from "@/lib/personalization";
 import { Filter, Bookmark, Sparkles } from "lucide-react";
 
-const STORIES_CACHE_KEY = "sportpulse_cached_stories_v9";
+const STORIES_CACHE_KEY = "sportpulse_cached_stories_v10";
 const USER_PREFS_KEY = "sportpulse_user_prefs_v1";
 const THEME_STORAGE_KEY = "sportpulse_theme";
 const INITIAL_LOAD_TIMEOUT_MS = 6000;

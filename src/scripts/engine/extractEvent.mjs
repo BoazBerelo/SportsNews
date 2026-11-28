@@ -36,6 +36,66 @@ const GENERIC_NON_CLUB_ENTITY_SLUGS = new Set([
   "other",
 ]);
 
+const STOP_WORDS_MULTI = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "what", "when", "where", "every",
+  "word", "said", "over", "into", "after", "about", "makes", "deals", "puts", "against",
+  "versus", "news", "update", "report", "reports", "how", "why", "who", "are", "was", "were",
+  "של", "את", "על", "עם", "אל", "לא", "כי", "הוא", "היא", "הם", "הן", "גם", "רק", "כל",
+  "אחרי", "לפני", "בין", "כך", "זה", "זאת", "אלה", "מה", "איך", "מי", "צפו", "דיווח",
+  "לקראת", "בעקבות", "נגד", "מול", "עוד", "יותר", "דרך", "היום", "אתמול", "כבר", "עדיין",
+  "רק", "שוב", "בדרך", "אצל", "תחת", "עד", "או", "אם",
+]);
+
+function normalizeTokenMorphology(raw = "") {
+  const clean = raw
+    .toLowerCase()
+    .replace(/['’"״׳]/g, "");
+  if (!clean) return "";
+  if (/^[\u0590-\u05ff]+$/.test(clean)) {
+    if (STOP_WORDS_MULTI.has(clean)) return "";
+    // Strip common 2-char or 1-char Hebrew prepositions/articles cleanly without corrupting roots
+    if (/^(?:מה|לה|בה|שה|ול|ומ|וב)/.test(clean) && clean.length >= 6) {
+      const s2 = clean.slice(2);
+      return STOP_WORDS_MULTI.has(s2) ? "" : s2;
+    }
+    if (/^(?:ה|ב|ל|ו|מ)/.test(clean) && clean.length >= 4) {
+      const s1 = clean.slice(1);
+      return STOP_WORDS_MULTI.has(s1) ? "" : s1;
+    }
+    return clean;
+  }
+  if (/^[a-z0-9_-]{3,}$/.test(clean) && !STOP_WORDS_MULTI.has(clean)) {
+    return clean;
+  }
+  return "";
+}
+
+/**
+ * Extract normalized multilingual (Hebrew + English) content tokens from sports text
+ * with morphological prefix stripping and zero hardcoded club/player dictionaries.
+ * WHY: Ensures offline/unextracted Hebrew articles still cluster reliably by atomic event.
+ * @param {string} [text=""]
+ * @returns {string[]}
+ */
+export function extractNormalizedContentTokens(text = "") {
+  const parts = String(text || "")
+    .toLowerCase()
+    .replace(/['’]s\b/g, "")
+    .replace(/['’"״׳]/g, "")
+    .replace(/[^\u0590-\u05ffa-z0-9_\-\s]/g, " ")
+    .split(/[\s-]+/)
+    .filter(Boolean);
+
+  const out = new Set();
+  for (const part of parts) {
+    const norm = normalizeTokenMorphology(part);
+    if (norm && norm.length >= 2) {
+      out.add(norm);
+    }
+  }
+  return [...out];
+}
+
 /**
  * Match a concept term safely: ASCII terms <= 5 chars use regex word boundaries so
  * "nba" or "atp" never collide with substrings inside unrelated words.
@@ -310,18 +370,9 @@ export function extractEventDeterministic(article) {
     competitionBadge = explicitBadge || "כדורגל אירופי ועולמי";
   }
 
-  const asciiTokens = headline
-    .toLowerCase()
-    .replace(/['’]s/g, "")
-    .replace(/[^a-z0-9\s-]/g, " ")
-    .split(/\s+/)
-    .filter(
-      (w) =>
-        w.length >= 4 &&
-        !["with", "from", "that", "this", "what", "every", "word", "said", "over", "into", "after", "about", "makes", "deals", "puts"].includes(w)
-    );
-
-  const eventFingerprintEn = [...new Set(asciiTokens)].join(" ").trim() || `${sport} ${category}`;
+  const contentTokens = extractNormalizedContentTokens(`${headline} ${excerpt.slice(0, 140)}`);
+  const eventFingerprintEn =
+    contentTokens.length > 0 ? contentTokens.join(" ") : `${sport} ${category}`;
   const signalScore =
     (article.wordCount || 0) >= 60 ? Math.min(100, Math.round((article.wordCount || 60) / 8)) : 10;
 
@@ -340,7 +391,64 @@ export function extractEventDeterministic(article) {
 }
 
 /**
- * Primary dynamic semantic extraction via Gemini in paced 12-article batches.
+ * Map raw Gemini extraction items back onto their source articles strictly by immutable
+ * string `id`, eliminating array/index shift bugs across batches.
+ * WHY: LLMs occasionally drop or reorder items in JSON arrays; mutable integer indices `i`
+ * previously caused one article's clubs/players to overwrite an adjacent article in Firestore.
+ * @param {object[]} items
+ * @param {object[]} batch
+ * @returns {{ extractedById: Map<string, object>, pendingIds: Set<string> }}
+ */
+export function mapExtractionBatchItems(items, batch) {
+  const extractedById = new Map();
+  const pendingIds = new Set();
+  if (!Array.isArray(batch) || batch.length === 0) {
+    return { extractedById, pendingIds };
+  }
+
+  const batchById = new Map();
+  for (const art of batch) {
+    if (art?.id) batchById.set(art.id, art);
+  }
+
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      const rawId = typeof item?.id === "string" ? item.id.trim() : "";
+      const art = rawId ? batchById.get(rawId) : undefined;
+      if (!art || extractedById.has(art.id)) continue;
+
+      const people = Array.isArray(item.people)
+        ? item.people.map((p) => String(p).trim().toLowerCase().replace(/[\s-]+/g, "_")).filter(Boolean)
+        : [];
+      const entityKeys = canonicalizeEntityKeys(
+        Array.isArray(item.entityKeys) ? item.entityKeys : [],
+        people
+      );
+
+      extractedById.set(art.id, {
+        isOffTopicOrBetting: Boolean(item.isOffTopicOrBetting),
+        articleKind: item.articleKind,
+        sport: item.sport,
+        gender: item.gender,
+        category: CATEGORY_LABELS[item.category] ? item.category : undefined,
+        competitionBadge: item.competitionBadge,
+        entityKeys,
+        people,
+        eventFingerprintEn: item.eventFingerprintEn,
+      });
+    }
+  }
+
+  for (const art of batch) {
+    if (art?.id && !extractedById.has(art.id)) {
+      pendingIds.add(art.id);
+    }
+  }
+  return { extractedById, pendingIds };
+}
+
+/**
+ * Primary dynamic semantic extraction via Gemini in paced 8-article batches keyed by immutable `id`.
  * Classifies sport, category, competition badge, off-topic/betting promo flag, canonical
  * club entityKeys, key people, and atomic-event fingerprints purely from article text.
  * Failed items return in `pendingIds` to retry incrementally via `pending_ai`.
@@ -358,10 +466,17 @@ export async function extractArticleEventsWithGemini(
   const pendingIds = new Set();
 
   if (!apiKey || !Array.isArray(articles) || articles.length === 0) {
+    // WHY: Never allow missing API keys (e.g., cron runs without secret) to silently mark
+    // unextracted articles as "done" in raw_articles; keep them in pendingIds instead.
+    if (Array.isArray(articles)) {
+      for (const art of articles) {
+        if (art?.id) pendingIds.add(art.id);
+      }
+    }
     return { extractedById, pendingIds };
   }
 
-  const BATCH_SIZE = 12;
+  const BATCH_SIZE = 8;
   for (let start = 0; start < articles.length; start += BATCH_SIZE) {
     if (start > 0) {
       // WHY: Brief pacing between batches smooths free-tier RPM spikes and cuts pending_ai fallback rate.
@@ -369,8 +484,8 @@ export async function extractArticleEventsWithGemini(
     }
 
     const batch = articles.slice(start, start + BATCH_SIZE);
-    const payloadItems = batch.map((art, localIdx) => ({
-      i: localIdx,
+    const payloadItems = batch.map((art) => ({
+      id: art.id,
       lang: art.sourceLang,
       feedHint: art.feedHint,
       headline: art.headline,
@@ -378,10 +493,11 @@ export async function extractArticleEventsWithGemini(
     }));
 
     const prompt = `Analyze these ${payloadItems.length} sports news articles strictly from each article's own text (make NO outdated assumptions about where a player or coach used to play!).
+Copy "id" VERBATIM from each input item (never renumber, truncate, or invent IDs).
 
 Return valid JSON: { "items": [ ... ] }
 For each item return:
-- "i": index
+- "id": exact string id copied verbatim from input
 - "isOffTopicOrBetting": boolean (true ONLY for betting odds, Winner/Toto odds promos, quizzes, TV/culture/lifestyle fluff, or non-sports content)
 - "articleKind": "single_event" | "roundup_multi_event" (multi-game scores/nightly recap/talking points) | "feature_opinion"
 - "sport": "football" | "basketball" | "tennis" | "other"
@@ -407,36 +523,12 @@ Articles: ${JSON.stringify(payloadItems)}`;
     });
 
     if (res.ok && Array.isArray(res.data?.items)) {
-      const seenIndices = new Set();
-      for (const item of res.data.items) {
-        const art = batch[item.i];
-        if (!art) continue;
-        seenIndices.add(item.i);
-
-        const people = Array.isArray(item.people)
-          ? item.people.map((p) => String(p).trim().toLowerCase().replace(/[\s-]+/g, "_")).filter(Boolean)
-          : [];
-        const entityKeys = canonicalizeEntityKeys(
-          Array.isArray(item.entityKeys) ? item.entityKeys : [],
-          people
-        );
-
-        extractedById.set(art.id, {
-          isOffTopicOrBetting: Boolean(item.isOffTopicOrBetting),
-          articleKind: item.articleKind,
-          sport: item.sport,
-          gender: item.gender,
-          category: CATEGORY_LABELS[item.category] ? item.category : undefined,
-          competitionBadge: item.competitionBadge,
-          entityKeys,
-          people,
-          eventFingerprintEn: item.eventFingerprintEn,
-        });
+      const mapped = mapExtractionBatchItems(res.data.items, batch);
+      for (const [id, ext] of mapped.extractedById.entries()) {
+        extractedById.set(id, ext);
       }
-      for (let localIdx = 0; localIdx < batch.length; localIdx++) {
-        if (!seenIndices.has(localIdx)) {
-          pendingIds.add(batch[localIdx].id);
-        }
+      for (const id of mapped.pendingIds) {
+        pendingIds.add(id);
       }
     } else {
       for (const art of batch) pendingIds.add(art.id);
