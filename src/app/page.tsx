@@ -1,11 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { Header } from "@/components/Header";
 import { CategoryBar } from "@/components/CategoryBar";
 import { StoryCard } from "@/components/StoryCard";
 import { StoryDetailModal } from "@/components/StoryDetailModal";
 import { BottomNav } from "@/components/BottomNav";
+import { OnboardingOverlay } from "@/components/OnboardingOverlay";
+import { BentoPulseRow } from "@/components/BentoPulseRow";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
 import {
   subscribeToStories,
@@ -13,15 +15,29 @@ import {
   getStoriesFromCdnFeed,
 } from "@/lib/firestoreService";
 import { isFreshRealStory, filterStoriesForView, FeedTab } from "@/lib/storyFilters";
-import { Filter, Bookmark } from "lucide-react";
+import { ENTITY_CATALOG } from "@/lib/entityCatalog";
+import {
+  applyPersonalizationAndBackfill,
+  DEFAULT_USER_PREFERENCES,
+  detectStoryImplicitTargets,
+  getTopImplicitSuggestion,
+  isRecentSpoilerCandidate,
+  NoiseFilterMode,
+  recordImplicitSignal,
+  ThemeMode,
+  UserPreferences,
+} from "@/lib/personalization";
+import { Filter, Bookmark, Sparkles } from "lucide-react";
 
 const STORIES_CACHE_KEY = "sportpulse_cached_stories_v9";
+const USER_PREFS_KEY = "sportpulse_user_prefs_v1";
+const THEME_STORAGE_KEY = "sportpulse_theme";
 const INITIAL_LOAD_TIMEOUT_MS = 6000;
 
 /**
- * Main SportPulse feed page component handling instant CDN feed hydration, non-blocking
- * real-time Firestore sync, local cache hydration, bottom navigation filtering, saved
- * bookmarks, and article detail modal state.
+ * Main SportPulse 2.1 Liquid Glass Bento page: combines instant CDN-first hydration,
+ * dual Dark/Light theme switching, 1-screen Onboarding (+ Skip), on-device implicit learning,
+ * Smart Backfill, Noise Filter, Spoiler Shield, and Store-Safe TL;DR reader.
  */
 export default function Home() {
   const [stories, setStories] = useState<Story[]>([]);
@@ -34,15 +50,54 @@ export default function Home() {
   const [activeModalArticle, setActiveModalArticle] = useState<SourceArticle | null>(null);
   const [savedStoryIds, setSavedStoryIds] = useState<string[]>([]);
 
-  // Load saved story IDs and fresh v9 local cache immediately on mount
+  const [theme, setTheme] = useState<ThemeMode>("dark");
+  const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_USER_PREFERENCES);
+  const [prefsHydrated, setPrefsHydrated] = useState(false);
+  const [showOnboardingModal, setShowOnboardingModal] = useState(false);
+
+  const persistPrefs = useCallback((updater: (prev: UserPreferences) => UserPreferences) => {
+    setPrefs((prev) => {
+      const next = updater(prev);
+      try {
+        localStorage.setItem(USER_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Hydrate theme, local user preferences, saved bookmarks, and v9 cache cleanly on mount
   useEffect(() => {
     try {
-      const raw = localStorage.getItem("sportpulse_saved_stories");
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          setSavedStoryIds(parsed);
+      const storedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+      if (storedTheme === "light" || storedTheme === "dark") {
+        setTheme(storedTheme);
+        document.documentElement.classList.toggle("dark", storedTheme === "dark");
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+
+    try {
+      const rawPrefs = localStorage.getItem(USER_PREFS_KEY);
+      if (rawPrefs) {
+        const parsed = JSON.parse(rawPrefs);
+        if (parsed && typeof parsed === "object") {
+          setPrefs({ ...DEFAULT_USER_PREFERENCES, ...parsed });
         }
+      }
+    } catch {
+      // Ignore malformed prefs
+    } finally {
+      setPrefsHydrated(true);
+    }
+
+    try {
+      const rawSaved = localStorage.getItem("sportpulse_saved_stories");
+      if (rawSaved) {
+        const parsed = JSON.parse(rawSaved);
+        if (Array.isArray(parsed)) setSavedStoryIds(parsed);
       }
     } catch {
       // Ignore storage read errors
@@ -65,11 +120,38 @@ export default function Home() {
     }
   }, []);
 
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors
+      }
+      document.documentElement.classList.toggle("dark", next === "dark");
+      return next;
+    });
+  }, []);
+
+  const bumpImplicitForStory = useCallback(
+    (story: Story, points: number) => {
+      const targets = detectStoryImplicitTargets(story, ENTITY_CATALOG);
+      if (targets.length === 0) return;
+      persistPrefs((prev) => {
+        let nextScores = prev.implicitScores || {};
+        for (const t of targets) {
+          nextScores = recordImplicitSignal(nextScores, t.id, t.label, points);
+        }
+        return { ...prev, implicitScores: nextScores };
+      });
+    },
+    [persistPrefs]
+  );
+
   const handleToggleSave = (storyId: string) => {
+    const wasSaved = savedStoryIds.includes(storyId);
     setSavedStoryIds((prev) => {
-      const next = prev.includes(storyId)
-        ? prev.filter((id) => id !== storyId)
-        : [...prev, storyId];
+      const next = wasSaved ? prev.filter((id) => id !== storyId) : [...prev, storyId];
       try {
         localStorage.setItem("sportpulse_saved_stories", JSON.stringify(next));
       } catch {
@@ -77,9 +159,13 @@ export default function Home() {
       }
       return next;
     });
+    if (!wasSaved) {
+      const targetStory = stories.find((s) => s.id === storyId);
+      if (targetStory) bumpImplicitForStory(targetStory, 4);
+    }
   };
 
-  // CDN-first hydration + non-blocking real-time Firestore sync with hard loading timeout
+  // CDN-first instant load + non-blocking real-time Firestore sync + failsafe loading timeout
   useEffect(() => {
     let mounted = true;
     let receivedRealtimeSync = false;
@@ -88,7 +174,6 @@ export default function Home() {
       if (mounted) setIsLoading(false);
     }, INITIAL_LOAD_TIMEOUT_MS);
 
-    // WHY: CDN feed resolves in <100ms on Firebase Hosting edge so cold WebChannel never stalls startup.
     getStoriesFromCdnFeed("all", 4000).then((cdnStories) => {
       if (!mounted || receivedRealtimeSync) return;
       const freshCdn = (cdnStories || []).filter((st) => isFreshRealStory(st));
@@ -98,7 +183,7 @@ export default function Home() {
         try {
           localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(freshCdn));
         } catch {
-          // Ignore storage write errors
+          // Ignore storage errors
         }
       }
     });
@@ -114,7 +199,7 @@ export default function Home() {
           try {
             localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
           } catch {
-            // Ignore storage write errors
+            // Ignore storage errors
           }
         }
         setIsLoading(false);
@@ -136,7 +221,6 @@ export default function Home() {
     };
   }, []);
 
-  // Handle manual refresh with 6s timeout and CDN fallback
   const handleRefresh = async () => {
     setIsRefreshing(true);
     try {
@@ -155,123 +239,252 @@ export default function Home() {
         try {
           localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
         } catch {
-          // Ignore storage write errors
+          // Ignore storage errors
         }
       }
     } catch (err) {
       console.error("Refresh error:", err);
     } finally {
       setIsLoading(false);
-      setTimeout(() => {
-        setIsRefreshing(false);
-      }, 500);
+      setTimeout(() => setIsRefreshing(false), 500);
     }
   };
 
-  const handleOpenDetails = (story: Story, article: SourceArticle) => {
+  const handleOpenDetails = (story: Story, article?: SourceArticle) => {
     setActiveModalStory(story);
-    setActiveModalArticle(article);
+    setActiveModalArticle(article || story.articles[0]);
   };
 
-  const handleCloseDetails = () => {
-    setActiveModalStory(null);
-    setActiveModalArticle(null);
-  };
-
-  const handleSelectCategory = (cat: SportCategory) => {
-    setSelectedCategory(cat);
-  };
-
-  // Filter stories based on selected category and bottom navigation tab
-  const filteredStories = filterStoriesForView(
-    stories,
-    currentBottomTab,
-    selectedCategory,
-    savedStoryIds
+  const handleDwellComplete = useCallback(
+    (story: Story) => bumpImplicitForStory(story, 2),
+    [bumpImplicitForStory]
   );
 
+  const handleExternalSourceClick = useCallback(
+    (story: Story) => bumpImplicitForStory(story, 4),
+    [bumpImplicitForStory]
+  );
+
+  const handleOnboardingComplete = (followedIds: string[], watchlistKeywords: string[]) => {
+    persistPrefs((prev) => ({
+      ...prev,
+      onboardingCompleted: true,
+      followedIds,
+      watchlistKeywords,
+    }));
+    setShowOnboardingModal(false);
+  };
+
+  const handleOnboardingSkip = () => {
+    persistPrefs((prev) => ({ ...prev, onboardingCompleted: true }));
+    setShowOnboardingModal(false);
+  };
+
+  const handleSetNoiseFilter = (noiseFilter: NoiseFilterMode) => {
+    persistPrefs((prev) => ({ ...prev, noiseFilter }));
+  };
+
+  const handleToggleSpoilerShield = () => {
+    persistPrefs((prev) => ({ ...prev, spoilerShield: !prev.spoilerShield }));
+  };
+
+  const handleAcceptImplicitSuggestion = (entityId: string) => {
+    persistPrefs((prev) => ({
+      ...prev,
+      followedIds: prev.followedIds.includes(entityId)
+        ? prev.followedIds
+        : [...prev.followedIds, entityId],
+    }));
+  };
+
+  const handleDismissImplicitSuggestion = (entityId: string) => {
+    persistPrefs((prev) => ({
+      ...prev,
+      dismissedSuggestions: { ...prev.dismissedSuggestions, [entityId]: Date.now() },
+    }));
+  };
+
+  const viewFiltered = useMemo(
+    () => filterStoriesForView(stories, currentBottomTab, selectedCategory, savedStoryIds),
+    [stories, currentBottomTab, selectedCategory, savedStoryIds]
+  );
+
+  const { primaryStories, backfillStories, isPersonalized } = useMemo(() => {
+    if (currentBottomTab === "saved" || selectedCategory !== "all") {
+      return applyPersonalizationAndBackfill(
+        viewFiltered,
+        { ...prefs, followedIds: [], watchlistKeywords: [] },
+        ENTITY_CATALOG
+      );
+    }
+    return applyPersonalizationAndBackfill(viewFiltered, prefs, ENTITY_CATALOG);
+  }, [viewFiltered, prefs, currentBottomTab, selectedCategory]);
+
+  const implicitSuggestion = useMemo(() => getTopImplicitSuggestion(prefs), [prefs]);
+  const totalFollowedCount = prefs.followedIds.length + prefs.watchlistKeywords.length;
+  const totalRenderedCount = primaryStories.length + backfillStories.length;
+  const shouldShowOnboarding = (prefsHydrated && !prefs.onboardingCompleted) || showOnboardingModal;
+
   return (
-    <main className="min-h-screen bg-[#0d0f14] pb-24 max-w-2xl mx-auto border-x border-[#212734]/40 shadow-2xl">
-      {/* Sleek, clean Header */}
+    <main className="min-h-screen pb-28 max-w-2xl mx-auto border-x border-[var(--glass-border)] shadow-2xl">
+      {shouldShowOnboarding && (
+        <OnboardingOverlay
+          initialFollowedIds={prefs.followedIds}
+          initialWatchlistKeywords={prefs.watchlistKeywords}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          onComplete={handleOnboardingComplete}
+          onSkip={handleOnboardingSkip}
+        />
+      )}
+
       <Header
         lastUpdatedText={lastUpdatedText}
         isRefreshing={isRefreshing}
         onRefresh={handleRefresh}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onOpenOnboarding={() => setShowOnboardingModal(true)}
+        followedCount={totalFollowedCount}
       />
 
-      {/* Horizontal Category Chips */}
       <CategoryBar
         selectedCategory={selectedCategory}
-        onSelectCategory={handleSelectCategory}
+        onSelectCategory={setSelectedCategory}
       />
 
-      {/* Live Status Pill */}
-      <div className="mx-4 my-2.5 p-2.5 rounded-xl bg-[#161a22] border border-gold/20 flex items-center justify-between text-xs text-gray-300">
-        <div className="flex items-center gap-2">
-          <span className="flex h-2 w-2 relative">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-          </span>
-          <span>
-            {currentBottomTab === "breaking" ? "מבזקים אחרונים (שנשמרים ל-12 שעות)" :
-             currentBottomTab === "stories" ? "סיפורי עומק, טורי דעה ומגזין" :
-             currentBottomTab === "saved" ? "הכתבות ששמרת לקריאה" :
-             "כל הפיד המאוחד • ללא כפילויות"}
-          </span>
+      {/* Noise Filter + Live Counter Strip */}
+      <div className="mx-4 my-2 p-2 rounded-2xl glass-card flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-1 bg-[var(--glass-subtle)] p-0.5 rounded-xl border border-[var(--glass-border)]">
+          <button
+            type="button"
+            onClick={() => handleSetNoiseFilter("all")}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition ${
+              prefs.noiseFilter === "all"
+                ? "bg-[var(--accent)] text-slate-950 font-bold shadow-sm"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            הכל כולל מבזקים
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSetNoiseFilter("verified_or_deep")}
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition ${
+              prefs.noiseFilter === "verified_or_deep"
+                ? "bg-[var(--accent)] text-slate-950 font-bold shadow-sm"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            מאומתים ועומק בלבד
+          </button>
         </div>
-        <span className="text-[11px] text-gold font-bold">
-          {filteredStories.length} פריטים
+
+        <span className="text-[11px] text-[var(--accent)] font-bold px-2">
+          {totalRenderedCount} סיפורים
         </span>
       </div>
 
-      {/* Story Feed */}
-      <div className="px-4 mt-2">
+      {/* Top Bento Row (Daily Pulse + Implicit Suggestion / Personalization Controls) */}
+      {currentBottomTab === "feed" && !isLoading && (
+        <BentoPulseRow
+          pulseStories={primaryStories.length > 0 ? primaryStories : backfillStories}
+          followedCount={totalFollowedCount}
+          spoilerShield={prefs.spoilerShield}
+          onOpenStory={(st) => handleOpenDetails(st)}
+          onToggleSpoilerShield={handleToggleSpoilerShield}
+          onOpenOnboarding={() => setShowOnboardingModal(true)}
+          implicitSuggestion={implicitSuggestion}
+          onAcceptSuggestion={handleAcceptImplicitSuggestion}
+          onDismissSuggestion={handleDismissImplicitSuggestion}
+        />
+      )}
+
+      {/* Story Feed + Smart Backfill */}
+      <div className="px-4 mt-1">
         {isLoading && stories.length === 0 ? (
           <div className="space-y-4">
             {[0, 1, 2].map((idx) => (
               <div
                 key={idx}
-                className="rounded-2xl bg-[#161a22] border border-[#212734] overflow-hidden animate-pulse"
+                className="rounded-2xl glass-card overflow-hidden animate-pulse"
               >
-                <div className="h-44 bg-[#1d222d]" />
+                <div className="h-44 bg-slate-700/20" />
                 <div className="p-4 space-y-3">
                   <div className="flex items-center justify-between">
-                    <div className="h-5 w-24 rounded-full bg-[#242a38]" />
-                    <div className="h-4 w-16 rounded bg-[#242a38]" />
+                    <div className="h-5 w-24 rounded-full bg-slate-700/30" />
+                    <div className="h-4 w-16 rounded bg-slate-700/30" />
                   </div>
-                  <div className="h-5 w-4/5 rounded bg-[#242a38]" />
-                  <div className="h-4 w-full rounded bg-[#1d222d]" />
-                  <div className="h-4 w-2/3 rounded bg-[#1d222d]" />
+                  <div className="h-5 w-4/5 rounded bg-slate-700/30" />
+                  <div className="h-4 w-full rounded bg-slate-700/20" />
                 </div>
               </div>
             ))}
           </div>
-        ) : filteredStories.length > 0 ? (
-          filteredStories.map((story) => (
-            <StoryCard
-              key={story.id}
-              story={story}
-              onOpenDetails={handleOpenDetails}
-              isSaved={savedStoryIds.includes(story.id)}
-              onToggleSave={handleToggleSave}
-            />
-          ))
+        ) : totalRenderedCount > 0 ? (
+          <>
+            {isPersonalized && primaryStories.length > 0 && (
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--accent)] mb-2 px-1">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>הבחירות שלך ({primaryStories.length})</span>
+              </div>
+            )}
+
+            {primaryStories.map((story) => (
+              <StoryCard
+                key={story.id}
+                story={story}
+                onOpenDetails={handleOpenDetails}
+                isSaved={savedStoryIds.includes(story.id)}
+                onToggleSave={handleToggleSave}
+                spoilerMasked={prefs.spoilerShield && isRecentSpoilerCandidate(story)}
+              />
+            ))}
+
+            {/* Smart Backfill Divider: never leave a follower with an empty screen */}
+            {backfillStories.length > 0 && (
+              <>
+                <div className="my-5 flex items-center gap-3">
+                  <div className="h-px flex-1 bg-[var(--glass-border)]" />
+                  <span className="text-[11px] font-bold text-[var(--text-secondary)] px-3 py-1 rounded-full glass-card">
+                    עוד כותרות מרכזיות היום
+                  </span>
+                  <div className="h-px flex-1 bg-[var(--glass-border)]" />
+                </div>
+
+                {backfillStories.map((story) => (
+                  <StoryCard
+                    key={story.id}
+                    story={story}
+                    onOpenDetails={handleOpenDetails}
+                    isSaved={savedStoryIds.includes(story.id)}
+                    onToggleSave={handleToggleSave}
+                    spoilerMasked={prefs.spoilerShield && isRecentSpoilerCandidate(story)}
+                  />
+                ))}
+              </>
+            )}
+          </>
         ) : (
-          <div className="py-20 text-center text-gray-400 px-6">
+          <div className="py-20 text-center text-[var(--text-secondary)] px-6">
             {currentBottomTab === "saved" ? (
               <>
-                <Bookmark className="w-12 h-12 mx-auto text-gray-600 mb-3" />
-                <p className="text-base font-semibold text-gray-200">עדיין לא שמרת כתבות</p>
-                <p className="text-xs text-gray-500 mt-1 max-w-xs mx-auto">
-                  תוכל לסמן כתבות למועדפים כדי לקרוא אותן מאוחר יותר בכל זמן שתרצה.
+                <Bookmark className="w-12 h-12 mx-auto opacity-40 mb-3" />
+                <p className="text-base font-semibold text-[var(--text-primary)]">
+                  עדיין לא שמרת כתבות
+                </p>
+                <p className="text-xs mt-1 max-w-xs mx-auto">
+                  סמן כתבות למועדפים כדי לקרוא אותן מאוחר יותר בכל זמן שתרצה.
                 </p>
               </>
             ) : (
               <>
-                <Filter className="w-12 h-12 mx-auto text-gray-600 mb-3" />
-                <p className="text-base font-semibold text-gray-200">לא נמצאו כתבות במדור זה</p>
-                <p className="text-xs text-gray-500 mt-1">
-                  נסה לבחור קטגוריה אחרת או לחזור ל&quot;כל הפיד&quot;
+                <Filter className="w-12 h-12 mx-auto opacity-40 mb-3" />
+                <p className="text-base font-semibold text-[var(--text-primary)]">
+                  לא נמצאו כתבות בסינון זה
+                </p>
+                <p className="text-xs mt-1">
+                  נסה לעבור למצב &quot;הכל כולל מבזקים&quot; או לחזור ל&quot;הכל&quot;
                 </p>
               </>
             )}
@@ -279,16 +492,21 @@ export default function Home() {
         )}
       </div>
 
-      {/* In-App Story Detail / Reader Modal */}
       <StoryDetailModal
         story={activeModalStory}
         initialArticle={activeModalArticle}
-        onClose={handleCloseDetails}
+        onClose={() => {
+          setActiveModalStory(null);
+          setActiveModalArticle(null);
+        }}
         isSaved={activeModalStory ? savedStoryIds.includes(activeModalStory.id) : false}
         onToggleSave={handleToggleSave}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onDwellComplete={handleDwellComplete}
+        onExternalSourceClick={handleExternalSourceClick}
       />
 
-      {/* Permanent Fixed Bottom Navigation */}
       <BottomNav
         currentTab={currentBottomTab}
         onSelectTab={setCurrentBottomTab}

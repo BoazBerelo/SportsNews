@@ -10,10 +10,16 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        background: "#0d0f14",
-        surface: "#161a22",
-        "surface-elevated": "#212734",
-        border: "#293142",
+        background: "var(--canvas-bg)",
+        surface: "var(--glass-bg)",
+        "surface-elevated": "var(--glass-elevated)",
+        border: "var(--glass-border)",
+        skyAccent: {
+          DEFAULT: "#38BDF8",
+          deep: "#0284C7",
+        },
+        editorialPaper: "#FAF8F5",
+        editorialInk: "#111315",
         gold: {
           DEFAULT: "#e6b042",
           light: "#f5c767",
@@ -26,8 +32,8 @@ const config: Config = {
         },
       },
       fontFamily: {
-        sans: ["var(--font-rubik)", "system-ui", "sans-serif"],
-        serif: ["var(--font-playfair)", "Georgia", "serif"],
+        sans: ["Rubik", "system-ui", "sans-serif"],
+        serif: ["Playfair Display", "Georgia", "serif"],
       },
     },
   },

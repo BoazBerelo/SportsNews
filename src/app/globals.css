@@ -3,17 +3,50 @@
 @tailwind utilities;
 
 :root {
-  --background: #0d0f14;
-  --foreground: #f3f4f6;
+  --canvas-bg: #FAF8F5;
+  --canvas-gradient: linear-gradient(180deg, #FAF8F5 0%, #F3EFE7 100%);
+  --glass-bg: rgba(255, 255, 255, 0.86);
+  --glass-elevated: rgba(255, 255, 255, 0.96);
+  --glass-subtle: rgba(255, 255, 255, 0.65);
+  --glass-border: #E5E2DC;
+  --glass-blur: 12px;
+  --text-primary: #111315;
+  --text-secondary: #525866;
+  --accent: #0284C7;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --verified: #15803D;
+  --verified-bg: rgba(21, 128, 61, 0.1);
+  --paywall-text: #92400E;
+  --paywall-bg: #FEF3C7;
+}
+
+.dark {
+  --canvas-bg: #0F172A;
+  --canvas-gradient: linear-gradient(160deg, #0F172A 0%, #162033 52%, #1E293B 100%);
+  --glass-bg: rgba(255, 255, 255, 0.06);
+  --glass-elevated: rgba(15, 23, 42, 0.84);
+  --glass-subtle: rgba(255, 255, 255, 0.04);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-blur: 16px;
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --accent: #38BDF8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --verified: #10B981;
+  --verified-bg: rgba(16, 185, 129, 0.14);
+  --paywall-text: #F59E0B;
+  --paywall-bg: rgba(245, 158, 11, 0.14);
 }
 
 body {
-  background-color: #0d0f14;
-  color: #f3f4f6;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  background: var(--canvas-gradient);
+  background-color: var(--canvas-bg);
+  color: var(--text-primary);
+  font-family: 'Rubik', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   direction: rtl;
+  transition: background-color 0.25s ease, color 0.2s ease;
 }
 
 /* Custom scrollbars for horizontal feeds */
@@ -25,14 +58,30 @@ body {
   scrollbar-width: none;
 }
 
-/* Glassmorphism effects */
-.glass-panel {
-  background: rgba(22, 26, 34, 0.75);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+/* Liquid Glass Bento Surfaces (adapts automatically across Midnight Dark & Warm Editorial Light) */
+.glass-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border: 1px solid var(--glass-border);
 }
 
-.gold-glow {
-  box-shadow: 0 0 25px -5px rgba(230, 176, 66, 0.25);
+.glass-header {
+  background: var(--glass-elevated);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border-bottom: 1px solid var(--glass-border);
+}
+
+.glass-nav {
+  background: var(--glass-elevated);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid var(--glass-border);
+}
+
+.glass-pill {
+  background: var(--glass-subtle);
+  border: 1px solid var(--glass-border);
+  color: var(--text-secondary);
 }

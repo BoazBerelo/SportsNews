@@ -19,12 +19,24 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#0d0f14",
+  themeColor: [
+    { media: "(prefers-color-scheme: dark)", color: "#0F172A" },
+    { media: "(prefers-color-scheme: light)", color: "#FAF8F5" },
+  ],
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
   userScalable: false,
 };
+
+// WHY: Prevents theme flash before React hydrates when the user previously chose Warm Editorial Light.
+const THEME_BOOTSTRAP_SCRIPT = `
+try {
+  if (localStorage.getItem("sportpulse_theme") === "light") {
+    document.documentElement.classList.remove("dark");
+  }
+} catch {}
+`;
 
 export default function RootLayout({
   children,
@@ -32,8 +44,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="he" dir="rtl" className="dark">
+    <html lang="he" dir="rtl" className="dark" suppressHydrationWarning>
       <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP_SCRIPT }} />
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -44,7 +57,7 @@ export default function RootLayout({
           rel="stylesheet"
         />
       </head>
-      <body className="bg-[#0d0f14] text-gray-100 min-h-screen selection:bg-gold selection:text-black">
+      <body className="min-h-screen antialiased selection:bg-[var(--accent)] selection:text-slate-950">
         {children}
       </body>
     </html>

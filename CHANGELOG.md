@@ -2,6 +2,18 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.4.0] - 2026-11-28 (`feat/phase1-liquid-glass-onboarding`)
+
+### Added & Redesigned (Phase 1 — Liquid Glass Bento Dual-Theme & Personalization)
+- **Liquid Glass Bento Dual-Theme (`globals.css`, `layout.tsx`, `tailwind.config.ts`, components):** Implemented Midnight Dark (`#0F172A -> #1E293B`) and Warm Editorial Light (`#FAF8F5`) themes with a pre-hydration theme bootstrap script and instant `☀️ / 🌙` toggles in `Header`, `OnboardingOverlay`, and `StoryDetailModal`.
+- **1-Screen Onboarding + Free-Text Watchlist (`OnboardingOverlay.tsx`, `entityCatalog.ts`):** Added a 10-second Liquid Glass Bento onboarding modal with Hebrew/English alias search (`בארסה`, `ספרס`, `אבדיה`), custom free-text Keyword Watchlist tracking, and a clear `"דלג — הראה לי את המיטב"` button.
+- **On-Device Implicit Learning, Smart Backfill, Noise Filter & Spoiler Shield (`personalization.ts`, `BentoPulseRow.tsx`, `page.tsx`):**
+  - Added top asymmetric Bento row with Daily Pulse text digest, `"עריכת קבוצות"`, `מגן ספוילרים (12 שע׳)` toggle, and a non-intrusive `"לקבע למעלה?"` suggestion card (`>= 6` decayed weekly points, 30-day dismissal snooze, `>= 15s` dwell / `+4` save/click tracking).
+  - Added `"עוד כותרות מרכזיות היום"` **Smart Backfill** divider so followers of a single club never see an empty screen.
+  - Added feed Noise Filter toggle (`הכל כולל מבזקים` vs `מאומתים ועומק בלבד`).
+- **Store-Safe TL;DR Reader & Error Reporting (`StoryCard.tsx`, `StoryDetailModal.tsx`):** Added factual credibility pills (`Tier 1 • אומת ב-X מקורות`, `🔒 למנויים`), prominent grounded `השורה התחתונה (TL;DR)` bullets, source perspectives, and an inline `דווח על טעות באיחוד/תגית` feedback control.
+- **UI & Unit QA (`tests/ui/ui.test.mjs`):** Added 5 Phase 1 test suites covering catalog alias search, Smart Backfill, Noise Filter, implicit learning decay/snooze, Spoiler Shield, and UI contracts (`43/43` total `npm test` passing).
+
 ## [0.3.0] - 2026-11-26 (`fix/engine-dehardcode-atomic-sync`)
 
 ### Changed & Fixed

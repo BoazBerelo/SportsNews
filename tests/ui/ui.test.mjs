@@ -17,6 +17,17 @@ import {
   filterStoriesForView,
   MAX_STORY_AGE_MS,
 } from "../../src/lib/storyFilters.ts";
+import {
+  ENTITY_CATALOG,
+  searchCatalogEntities,
+} from "../../src/lib/entityCatalog.ts";
+import {
+  applyPersonalizationAndBackfill,
+  DEFAULT_USER_PREFERENCES,
+  getTopImplicitSuggestion,
+  isRecentSpoilerCandidate,
+  recordImplicitSignal,
+} from "../../src/lib/personalization.ts";
 
 const ROOT_DIR = process.cwd();
 
@@ -234,5 +245,185 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
       true,
       "Expected out/feeds/all.json in static build output"
     );
+  });
+});
+
+describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-Theme UI", () => {
+  const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
+
+  it("searches normalized entity catalog by Hebrew and English aliases", () => {
+    assert.ok(searchCatalogEntities("בארסה").some((e) => e.id === "barcelona"));
+    assert.ok(searchCatalogEntities("ספרס").some((e) => e.id === "spurs_nba" || e.id === "tottenham"));
+    assert.ok(searchCatalogEntities("אבדיה").some((e) => e.id === "deni_avdija"));
+  });
+
+  it("handles skipped onboarding (agnostic), single-club Smart Backfill, Watchlist keywords, and Noise Filter", () => {
+    const sampleStories = [
+      {
+        id: "cluster-arsenal-1",
+        headline: "ארסנל ניצחה את ליברפול 1:2",
+        summary: "ניצחון חשוב לתותחנים",
+        imageUrl: "/default-story-bg.jpg",
+        category: "uefa-tournaments",
+        categoryLabel: "כדורגל אירופי ועולמי",
+        entityKeys: ["football:men:arsenal", "football:men:liverpool"],
+        storyType: "breaking",
+        independentSourceCount: 3,
+        updatedAt: "לפני 10 דק׳",
+        pubDateTimestamp: NOW - 2 * 3600 * 1000,
+        articles: [{ sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "Arsenal", excerpt: "", publishedAt: "10:00" }],
+      },
+      {
+        id: "cluster-single-breaking",
+        headline: "מבזק קצר על הפועל באר שבע",
+        summary: "אימון בוקר רגיל",
+        imageUrl: "/default-story-bg.jpg",
+        category: "israeli-football",
+        categoryLabel: "ליגת העל ונבחרת",
+        entityKeys: ["football:men:hapoel_bs"],
+        storyType: "breaking",
+        independentSourceCount: 1,
+        updatedAt: "לפני 1 שע׳",
+        pubDateTimestamp: NOW - 3 * 3600 * 1000,
+        articles: [{ sourceId: "one", sourceName: "ONE", sourceLang: "he", headline: "BS", excerpt: "", publishedAt: "09:00" }],
+      },
+      {
+        id: "cluster-oscar-story",
+        headline: "ראיון עומק עם אוסקר גלוך",
+        summary: "הכוכב הישראלי מסכם עונה באירופה",
+        imageUrl: "/default-story-bg.jpg",
+        category: "uefa-tournaments",
+        categoryLabel: "כדורגל אירופי ועולמי",
+        entityKeys: [],
+        storyType: "story",
+        independentSourceCount: 1,
+        updatedAt: "אתמול",
+        pubDateTimestamp: NOW - 24 * 3600 * 1000,
+        articles: [{ sourceId: "sport5", sourceName: "ספורט 5", sourceLang: "he", headline: "Gloukh", excerpt: "", publishedAt: "12:00" }],
+      },
+    ];
+
+    // 1. Skipped onboarding -> agnostic default feed (no Smart Backfill split)
+    const agnostic = applyPersonalizationAndBackfill(
+      sampleStories,
+      { ...DEFAULT_USER_PREFERENCES, onboardingCompleted: true },
+      ENTITY_CATALOG,
+      NOW
+    );
+    assert.equal(agnostic.isPersonalized, false);
+    assert.equal(agnostic.primaryStories.length, 3);
+    assert.equal(agnostic.backfillStories.length, 0);
+
+    // 2. Single followed club -> primary + Smart Backfill
+    const arsenalOnly = applyPersonalizationAndBackfill(
+      sampleStories,
+      { ...DEFAULT_USER_PREFERENCES, onboardingCompleted: true, followedIds: ["arsenal"] },
+      ENTITY_CATALOG,
+      NOW
+    );
+    assert.equal(arsenalOnly.isPersonalized, true);
+    assert.deepEqual(arsenalOnly.primaryStories.map((s) => s.id), ["cluster-arsenal-1"]);
+    assert.equal(arsenalOnly.backfillStories.length, 2);
+
+    // 3. Free-text Watchlist keyword matching
+    const watchlistMatch = applyPersonalizationAndBackfill(
+      sampleStories,
+      { ...DEFAULT_USER_PREFERENCES, onboardingCompleted: true, watchlistKeywords: ["אוסקר גלוך"] },
+      ENTITY_CATALOG,
+      NOW
+    );
+    assert.deepEqual(watchlistMatch.primaryStories.map((s) => s.id), ["cluster-oscar-story"]);
+
+    // 4. Noise Filter ("verified_or_deep") keeps >=2 sources or story features and drops 1-source breaking
+    const denoised = applyPersonalizationAndBackfill(
+      sampleStories,
+      { ...DEFAULT_USER_PREFERENCES, onboardingCompleted: true, noiseFilter: "verified_or_deep" },
+      ENTITY_CATALOG,
+      NOW
+    );
+    assert.deepEqual(
+      denoised.primaryStories.map((s) => s.id),
+      ["cluster-arsenal-1", "cluster-oscar-story"]
+    );
+  });
+
+  it("accumulates implicit signals, surfaces suggestion at >=6 points, and snoozes dismissed items for 30 days", () => {
+    let scores = {};
+    scores = recordImplicitSignal(scores, "arsenal", "ארסנל", 2, NOW - 3600 * 1000);
+    scores = recordImplicitSignal(scores, "arsenal", "ארסנל", 2, NOW - 1800 * 1000);
+
+    let prefs = { ...DEFAULT_USER_PREFERENCES, implicitScores: scores };
+    assert.equal(getTopImplicitSuggestion(prefs, NOW), null);
+
+    scores = recordImplicitSignal(scores, "arsenal", "ארסנל", 2.5, NOW);
+    prefs = { ...DEFAULT_USER_PREFERENCES, implicitScores: scores };
+    const sug = getTopImplicitSuggestion(prefs, NOW);
+    assert.equal(sug?.id, "arsenal");
+    assert.ok((sug?.score || 0) >= 6);
+
+    // Dismissing snoozes for 30 days
+    prefs = { ...prefs, dismissedSuggestions: { arsenal: NOW - 5 * 24 * 3600 * 1000 } };
+    assert.equal(getTopImplicitSuggestion(prefs, NOW), null);
+
+    // Re-surfaces only after >30 days if score stays high, or skips once followed
+    prefs = { ...prefs, dismissedSuggestions: {}, followedIds: ["arsenal"] };
+    assert.equal(getTopImplicitSuggestion(prefs, NOW), null);
+  });
+
+  it("flags recent (<12h) scoreline stories for Spoiler Shield while ignoring >12h stories", () => {
+    assert.equal(
+      isRecentSpoilerCandidate(
+        {
+          id: "cluster-recent-win",
+          headline: "פורטלנד ניצחה את הספרס 111:116",
+          summary: "דני אבדיה קלע 33 נקודות",
+          imageUrl: "/default-story-bg.jpg",
+          category: "nba",
+          categoryLabel: "NBA",
+          storyType: "breaking",
+          updatedAt: "עודכן עכשיו",
+          pubDateTimestamp: NOW - 2 * 3600 * 1000,
+          articles: [],
+        },
+        NOW
+      ),
+      true
+    );
+    assert.equal(
+      isRecentSpoilerCandidate(
+        {
+          id: "cluster-old-win",
+          headline: "פורטלנד ניצחה את הספרס 111:116",
+          summary: "דני אבדיה קלע 33 נקודות",
+          imageUrl: "/default-story-bg.jpg",
+          category: "nba",
+          categoryLabel: "NBA",
+          storyType: "story",
+          updatedAt: "אתמול",
+          pubDateTimestamp: NOW - 20 * 3600 * 1000,
+          articles: [],
+        },
+        NOW
+      ),
+      false
+    );
+  });
+
+  it("contains required Phase 1 Dual-Theme, Onboarding Skip, TL;DR, and Report UI contracts", () => {
+    const onboardingSrc = fs.readFileSync(
+      path.join(ROOT_DIR, "src/components/OnboardingOverlay.tsx"),
+      "utf8"
+    );
+    const headerSrc = fs.readFileSync(path.join(ROOT_DIR, "src/components/Header.tsx"), "utf8");
+    const modalSrc = fs.readFileSync(
+      path.join(ROOT_DIR, "src/components/StoryDetailModal.tsx"),
+      "utf8"
+    );
+
+    assert.ok(onboardingSrc.includes("דלג"));
+    assert.ok(onboardingSrc.includes("מעקב חופשי"));
+    assert.ok(headerSrc.includes("החלף מצב תצוגה"));
+    assert.ok(modalSrc.includes("השורה התחתונה (TL;DR)"));
+    assert.ok(modalSrc.includes("דווח על טעות באיחוד/תגית"));
   });
 });
