@@ -2,6 +2,14 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.1] - 2026-11-29 (`fix/world-football-routing-and-live-qa`)
+
+### Fixed
+- **World & European Football Routing (`src/scripts/engine/extractEvent.mjs`, `src/scripts/fetchAndCluster.mjs`)**: Added `normalizeStoryCategory()` and clarified Gemini extraction rules so all Premier League, La Liga, Serie A, Bundesliga, UCL/Europa/Conference League, and non-Tottenham/non-Israeli world football routes strictly to `"uefa-tournaments"` (`כדורגל אירופי ועולמי`) instead of `"global-stories"`, eliminating empty World Football filter results.
+- **Strict 1 Article Per Publisher (`src/scripts/engine/clusterEngine.mjs`)**: Tightened `applyClusterCapsAndOrigin()` `maxPerSource` from `2` to `1` so duplicate pills from the same publisher (e.g. `2x Ynet ספורט` or `2x וואלה!`) never appear inside one story card.
+- **Fan Violence Sub-Event Cue & Arabic/Cyrillic Script Guard (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/validators.mjs`)**: Added `"תקפו"`/`"תקיפה"` to `detectSubEventType()` and expanded `validateHebrewText()` / `sanitizeHebrewText()` to catch and strip Arabic (`\u0600-\u06ff`) and Cyrillic (`\u0400-\u04ff`) character leaks.
+- **Real-Data Production QA Gate (`tests/live/feedAudit.test.mjs`, `package.json`)**: Added `npm run test:live` (wired into `npm test`) auditing real built `out/feeds/all.json` across routing, publisher uniqueness, script purity, lifecycle freshness, grounding, and raised 800-word depth thresholds; bumped `SCHEMA_VERSION = 12`, `EXTRACTION_VERSION = 8`, and `STORIES_CACHE_KEY = "sportpulse_cached_stories_v12"`.
+
 ## [0.5.0] - 2026-11-29 (`feat/engine-v2-lifecycle-and-grounding`)
 
 ### Engine V2 Overhaul (Event Lifecycle, Sub-Event Split, Grounding Guard & Depth Bar)
