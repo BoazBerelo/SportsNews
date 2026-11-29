@@ -1,6 +1,6 @@
 /**
  * @fileoverview Unit & Contract Tests for SportPulse Engine Validators, Timestamps,
- * Ranking Gravity / Diversity Cap, Cluster Caps, Synthesis Cost Control, and v7 Story Schema.
+ * Ranking Gravity / Diversity Cap, Cluster Caps, Synthesis Cost Control, and Story Schema.
  */
 
 import { describe, it } from "node:test";
@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 
 import {
   validateHebrewText,
+  sanitizeHebrewText,
   extractTruePublishedTimestamp,
   resolveArticleTimestamp,
   validateStoryContract,
@@ -52,6 +53,10 @@ describe("Hebrew Script Purity Validator", () => {
     const thaiRes = validateHebrewText("קנדה ומקסיקו הבטיחו את מקומן בגביע המว הנשים");
     assert.equal(thaiRes.valid, false);
     assert.ok(thaiRes.issues.some((msg) => msg.includes("non-Hebrew/non-Latin")));
+
+    // Ensure sanitizeHebrewText removes only foreign letters without eating adjacent Hebrew letters
+    assert.equal(sanitizeHebrewText("שחקן Дמיטרי"), "שחקן מיטרי");
+    assert.equal(sanitizeHebrewText("גביע המว הנשים"), "גביע המ הנשים");
   });
 
   it("accepts clean Hebrew mixed with standalone English acronyms and hyphenated prefixes", () => {

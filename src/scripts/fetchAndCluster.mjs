@@ -507,6 +507,7 @@ async function fetchFullArticleDetails(url, sourceId) {
  * @param {number} wordCount
  * @param {string} sourceLang
  * @param {string} [eventPhase="general"]
+ * @param {string} [articleKind="single_event"]
  * @returns {"story" | "breaking"}
  */
 export function determineStoryType(

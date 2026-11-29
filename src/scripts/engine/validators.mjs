@@ -2,7 +2,7 @@
  * @fileoverview Guards & Validators for SportPulse Core Engine.
  * Enforces Hebrew script hygiene, real publication timestamp extraction,
  * frozen firstSeenAt locks (stopping homepage scrapers from faking freshness),
- * off-topic/promo rejection, and v7 story schema checks.
+ * off-topic/promo rejection, and current story schema checks.
  */
 
 /** Freshness TTL (12h) after which breaking-news stories expire from feed & Firestore. */
@@ -118,7 +118,7 @@ export function validateHebrewText(text = "") {
 export function sanitizeHebrewText(text = "") {
   return String(text || "")
     .replace(/[\u3000-\u9fff\uff00-\uffef]+/gu, "")
-    .replace(/(?!\p{Script=Hebrew})(?!\p{Script=Latin})\p{L}+/gu, "")
+    .replace(/(?:(?!\p{Script=Hebrew})(?!\p{Script=Latin})\p{L})+/gu, "")
     .replace(/\s+/g, " ")
     .trim();
 }
