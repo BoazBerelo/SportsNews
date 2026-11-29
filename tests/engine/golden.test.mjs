@@ -19,6 +19,7 @@ import {
   detectEventPhase,
   detectSubEventType,
   normalizeStoryCategory,
+  validateAndNormalizeCompetitionBadge,
 } from "../../src/scripts/engine/extractEvent.mjs";
 import {
   canArticlesPotentiallyMerge,
@@ -1243,9 +1244,31 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
   it("routes all non-Tottenham/non-Israeli football (La Liga, Premier League) to uefa-tournaments and detects 'תקפו' violence", () => {
     assert.equal(normalizeStoryCategory("football", "global-stories", "לה ליגה"), "uefa-tournaments");
     assert.equal(normalizeStoryCategory("football", "global-stories", "פרמייר ליג"), "uefa-tournaments");
+    assert.equal(normalizeStoryCategory("basketball", "israeli-basketball", "יורוליג"), "euroleague");
     assert.equal(normalizeStoryCategory("football", "tottenham", "פרמייר ליג"), "tottenham");
     assert.equal(normalizeStoryCategory("football", "israeli-football", "ליגת העל"), "israeli-football");
     assert.equal(normalizeStoryCategory("other", "global-stories", "ספורט עולמי"), "global-stories");
+
+    assert.equal(
+      validateAndNormalizeCompetitionBadge(
+        "ליגת האלופות",
+        "קנדה ומקסיקו הבטיחו את מקומן בגביע העולם ובאולימפיאדה",
+        "uefa-tournaments"
+      ),
+      "גביע העולם"
+    );
+    assert.equal(
+      validateAndNormalizeCompetitionBadge(
+        "פרמייר ליג",
+        "סוונסי נגד קארדיף בצ'מפיונשיפ: חדשות הרכבים",
+        "uefa-tournaments"
+      ),
+      "צ'מפיונשיפ"
+    );
+    assert.equal(
+      detectEventPhase({ headline: "סוונסי נגד קארדיף: חדשות הרכבים ושידור חי" }),
+      "live"
+    );
 
     assert.equal(
       detectSubEventType(

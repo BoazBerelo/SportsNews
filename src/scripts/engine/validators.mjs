@@ -2,7 +2,7 @@
  * @fileoverview Guards & Validators for SportPulse Core Engine.
  * Enforces Hebrew script hygiene, real publication timestamp extraction,
  * frozen firstSeenAt locks (stopping homepage scrapers from faking freshness),
- * off-topic/promo rejection, and v7 story schema checks.
+ * off-topic/promo rejection, and current story schema checks.
  */
 
 /** Freshness TTL (12h) after which breaking-news stories expire from feed & Firestore. */
@@ -13,6 +13,8 @@ export const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const CJK_REGEX = /[\u3000-\u9fff\uff00-\uffef]/;
 const ARABIC_REGEX = /[\u0600-\u06ff]/;
 const CYRILLIC_REGEX = /[\u0400-\u04ff]/;
+// WHY: Catches any unexpected non-Hebrew, non-Latin letter (Thai, Devanagari, Greek, etc.) that slipped out of translation.
+const FOREIGN_SCRIPT_LETTER_REGEX = /(?!\p{Script=Hebrew})(?!\p{Script=Latin})\p{L}/u;
 // WHY: Catches broken model outputs like "אספיליקueta" while still allowing standalone acronyms like "NBA" or "ב-NBA".
 const MIXED_SCRIPT_INSIDE_WORD_REGEX = /[\u0590-\u05ff][a-zA-Z]|[a-zA-Z][\u0590-\u05ff]/;
 
@@ -99,6 +101,9 @@ export function validateHebrewText(text = "") {
   if (CYRILLIC_REGEX.test(str)) {
     issues.push("contains stray Cyrillic characters inside Hebrew text");
   }
+  if (FOREIGN_SCRIPT_LETTER_REGEX.test(str)) {
+    issues.push("contains stray non-Hebrew/non-Latin script letters");
+  }
   if (MIXED_SCRIPT_INSIDE_WORD_REGEX.test(str)) {
     issues.push("contains mixed Latin/Hebrew characters glued inside a single token");
   }
@@ -106,13 +111,14 @@ export function validateHebrewText(text = "") {
 }
 
 /**
- * Deterministically strip stray CJK/Arabic/Cyrillic glyphs and collapse repeated whitespace.
+ * Deterministically strip stray non-Hebrew/non-Latin letters (CJK, Arabic, Cyrillic, Thai, etc.) and collapse repeated whitespace.
  * @param {string} text
  * @returns {string}
  */
 export function sanitizeHebrewText(text = "") {
   return String(text || "")
-    .replace(/[\u3000-\u9fff\uff00-\uffef\u0600-\u06ff\u0400-\u04ff]+/g, "")
+    .replace(/[\u3000-\u9fff\uff00-\uffef]+/gu, "")
+    .replace(/(?:(?!\p{Script=Hebrew})(?!\p{Script=Latin})\p{L})+/gu, "")
     .replace(/\s+/g, " ")
     .trim();
 }
