@@ -47,6 +47,8 @@ import {
   extractArticleEventsWithGemini,
   canonicalizeEntityKeys,
   normalizeStoryCategory,
+  validateAndNormalizeCompetitionBadge,
+  extractNormalizedContentTokens,
 } from "./engine/extractEvent.mjs";
 import { DEFAULT_GEMINI_MODELS, SYNTHESIS_GEMINI_MODELS } from "./engine/geminiClient.mjs";
 import {
@@ -86,8 +88,8 @@ const firebaseConfig = {
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
-const SCHEMA_VERSION = 12;
-const EXTRACTION_VERSION = 8;
+const SCHEMA_VERSION = 13;
+const EXTRACTION_VERSION = 10;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -512,8 +514,12 @@ export function determineStoryType(
   paragraphs,
   wordCount,
   sourceLang,
-  eventPhase = "general"
+  eventPhase = "general",
+  articleKind = "single_event"
 ) {
+  if (articleKind === "roundup_multi_event") {
+    return "breaking";
+  }
   const h = (headline || "").toLowerCase();
   const safeParagraphs = Array.isArray(paragraphs) ? paragraphs : [];
   const isEditorial = [
@@ -560,8 +566,16 @@ export function buildStoryObject(rawGroup) {
   const tournamentArt = cleanedArticles.find((a) =>
     EUROPEAN_TOURNAMENT_BADGES.includes(a.competitionBadge)
   );
-  const finalBadge =
+  const rawBadge =
     tournamentArt?.competitionBadge || baseClassArt.competitionBadge || CATEGORY_LABELS[baseClassArt.category];
+  const combinedBadgeText = cleanedArticles
+    .map((a) => `${a.headline || ""} ${a.excerpt || ""}`)
+    .join(" ");
+  const finalBadge = validateAndNormalizeCompetitionBadge(
+    rawBadge,
+    combinedBadgeText,
+    baseClassArt.category
+  );
   const finalCategory = normalizeStoryCategory(
     baseClassArt.sport,
     baseClassArt.category,
@@ -634,6 +648,39 @@ export function buildStoryObject(rawGroup) {
     pubDateTimestamp: latestTs,
     articles: sanitizedArticles,
   };
+}
+
+const ROUNDUP_HEADLINE_RX = /^(?:עדכוני\s+NBA|סיכום\s+(?:הלילה|משחקי)|NBA buzz)/i;
+
+/**
+ * Suppress `roundup_multi_event` stories (e.g., "NBA buzz: Wizards fire Keefe") when a dedicated
+ * `single_event` story already covers the same topic in the same category, preventing duplicate cards.
+ * @param {object[]} stories
+ * @returns {object[]}
+ */
+export function suppressRoundupDuplicateStories(stories) {
+  if (!Array.isArray(stories) || stories.length === 0) return [];
+  const isRoundupStory = (s) =>
+    s?.articleKind === "roundup_multi_event" || ROUNDUP_HEADLINE_RX.test(s?.headline || "");
+  const singles = stories.filter((s) => !isRoundupStory(s));
+
+  return stories.filter((st) => {
+    if (!isRoundupStory(st)) return true;
+    const tokR = new Set(extractNormalizedContentTokens(st.headline || ""));
+    if (tokR.size < 3) return true;
+
+    const shadowed = singles.some((sg) => {
+      if (sg.category !== st.category) return false;
+      const tokS = new Set(extractNormalizedContentTokens(sg.headline || ""));
+      let overlap = 0;
+      for (const t of tokR) {
+        if (tokS.has(t)) overlap++;
+      }
+      const dice = tokR.size + tokS.size > 0 ? (2 * overlap) / (tokR.size + tokS.size) : 0;
+      return overlap >= 3 && dice >= 0.45;
+    });
+    return !shadowed;
+  });
 }
 
 function withTimeout(promise, ms, label) {
@@ -931,7 +978,8 @@ export async function run() {
               art.contentParagraphs,
               art.wordCount,
               art.sourceLang,
-              art.eventPhase
+              art.eventPhase,
+              art.articleKind
             );
             if (now - art.pubDateTimestamp > MAX_STORY_AGE_MS) {
               art.skipReason = "cached article > 3d";
@@ -998,7 +1046,8 @@ export async function run() {
           art.contentParagraphs,
           art.wordCount,
           art.sourceLang,
-          art.eventPhase
+          art.eventPhase,
+          art.articleKind
         );
         if (now - art.pubDateTimestamp > MAX_STORY_AGE_MS) {
           art.skipReason = "expired article (>3d)";
@@ -1042,7 +1091,8 @@ export async function run() {
       paragraphs,
       wordCount,
       cached.sourceLang || "en",
-      cachedPhase
+      cachedPhase,
+      cached.extraction.articleKind || "single_event"
     );
     if (storyType !== "story") continue;
 
@@ -1095,7 +1145,10 @@ export async function run() {
       if (aiExt.isOffTopicOrBetting) {
         art.skipReason = "ai off-topic / betting odds";
       }
-      if (aiExt.articleKind) art.articleKind = aiExt.articleKind;
+      // Preserve structural multi-event roundup classification so AI opinion tags cannot re-admit buzz roundups as deep features
+      if (aiExt.articleKind && art.articleKind !== "roundup_multi_event") {
+        art.articleKind = aiExt.articleKind;
+      }
       // Preserve explicit deterministic live tickers / final scorelines when present, else adopt AI phase
       const detPhase = art.eventPhase || detectEventPhase(art);
       if (detPhase === "live" || detPhase === "final_result") {
@@ -1111,32 +1164,22 @@ export async function run() {
       }
       if (aiExt.sport) art.sport = aiExt.sport;
       if (aiExt.gender) art.gender = aiExt.gender;
-      if (aiExt.category) {
-        art.category = normalizeStoryCategory(art.sport, aiExt.category, aiExt.competitionBadge);
-        art.categoryLabel = CATEGORY_LABELS[art.category] || art.categoryLabel;
-      }
+      const candidateBadge = isDetTournamentBadge ? detBadge : (aiExt.competitionBadge || art.competitionBadge);
+      art.competitionBadge = validateAndNormalizeCompetitionBadge(
+        candidateBadge,
+        `${art.headline || ""} ${art.excerpt || ""}`,
+        art.category
+      );
+      art.category = normalizeStoryCategory(art.sport, art.category, art.competitionBadge);
+      art.categoryLabel = CATEGORY_LABELS[art.category] || art.categoryLabel;
       art.storyType = determineStoryType(
         art.headline,
         art.contentParagraphs,
         art.wordCount,
         art.sourceLang,
-        art.eventPhase
+        art.eventPhase,
+        art.articleKind
       );
-      // WHY: Explicit continental tournament badges (UCL/Europa/Conference) detected from article text
-      // must never be downgraded to domestic leagues (e.g. Premier League) by model output.
-      if (isDetTournamentBadge) {
-        art.competitionBadge = detBadge;
-        if (
-          art.category !== "tottenham" &&
-          art.category !== "israeli-football" &&
-          ["ליגת האלופות", "הליגה האירופית", "קונפרנס ליג"].includes(detBadge)
-        ) {
-          art.category = "uefa-tournaments";
-          art.categoryLabel = CATEGORY_LABELS["uefa-tournaments"];
-        }
-      } else if (aiExt.competitionBadge) {
-        art.competitionBadge = aiExt.competitionBadge;
-      }
       if (Array.isArray(aiExt.people)) {
         art.people = aiExt.people;
       }
@@ -1217,9 +1260,11 @@ export async function run() {
   }
 
   const clusters = clusterExtractedArticles(validArticles, verifiedPairs);
-  const builtStories = suppressSupersededPreMatchClusters(
-    clusters.map((cl) => buildStoryObject(cl)),
-    now
+  const builtStories = suppressRoundupDuplicateStories(
+    suppressSupersededPreMatchClusters(
+      clusters.map((cl) => buildStoryObject(cl)),
+      now
+    )
   );
 
   // 6. League-Agnostic Universal Story Gravity Ranking + Diversity Cap

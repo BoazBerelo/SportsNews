@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.2] - 2026-11-29 (`feat/content-qa-coverage-and-badge-guards`)
+
+### Fixed & Hardened
+- **Grounded Competition Badges & Israeli/NBA Category Routing (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/validators.mjs`, `src/scripts/fetchAndCluster.mjs`)**: Added `validateAndNormalizeCompetitionBadge()` (expanding `detectExplicitCompetitionBadge()` to detect World Cup `גביע העולם`, EFL Championship `צ'מפיונשיפ`, `גביע ליברטדורס`, and `MLS`, and rejecting hallucinated UCL/Europa badges absent from source text), extended `normalizeStoryCategory()` to keep Israeli football (`ליגת העל`, `גביע המדינה`, `נבחרת ישראל`) out of `uefa-tournaments` and route `NBA` / Euroleague items properly, upgraded `validateHebrewText()` / `sanitizeHebrewText()` with a universal non-Hebrew/non-Latin Unicode letter check (catching stray Thai/Greek/Indic letters in addition to CJK/Arabic/Cyrillic), and detected inline `"שידור חי"` as `"live"` phase.
+- **No Roundups in Deep Tab & Duplicate Roundup Suppression (`src/scripts/fetchAndCluster.mjs`, `src/scripts/engine/extractEvent.mjs`)**: Excluded `roundup_multi_event` (`NBA buzz` / `"עדכוני NBA"` / `"latest news, including"`) from `"story"` (`כתבות עומק`) in `determineStoryType()`, prevented Gemini opinion labels from overwriting structural roundup detection, added `suppressRoundupDuplicateStories()` to drop roundup duplicates when a dedicated single-event story covers the same topic, and bumped `SCHEMA_VERSION = 13`, `EXTRACTION_VERSION = 10`, and `STORIES_CACHE_KEY = "sportpulse_cached_stories_v13"`.
+- **10-Invariant Live Production Content QA Gate (`tests/live/feedAudit.test.mjs`, `tests/engine/golden.test.mjs`, `tests/engine/validators.test.mjs`)**: Expanded `npm run test:live` from 4 checks to 10 full real-content invariants covering World Football routing, badge/category consistency (forbidding Israeli football under World Football or `NBA` under `global-stories`), zero betting promos, unique IDs + 1-per-publisher cap, zero unmerged homepage duplicate cards, intra-cluster coherence, lifecycle consistency, full TL;DR/headline/summary factual grounding, universal script purity, and depth/media integrity.
+
 ## [0.5.1] - 2026-11-29 (`fix/world-football-routing-and-live-qa`)
 
 ### Fixed

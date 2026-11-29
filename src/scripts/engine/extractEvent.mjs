@@ -197,6 +197,18 @@ export function detectExplicitCompetitionBadge(text = "") {
   if (lower.includes("ליגת ווינר סל") || lower.includes("ווינר סל")) {
     return "ליגת ווינר סל";
   }
+  if (lower.includes("גביע העולם") || lower.includes("world cup") || lower.includes("מונדיאל")) {
+    return "גביע העולם";
+  }
+  if (lower.includes("צ'מפיונשיפ") || lower.includes("צ׳מפיונשיפ") || /\bchampionship\b/.test(lower)) {
+    return "צ'מפיונשיפ";
+  }
+  if (lower.includes("ליברטדורס") || lower.includes("libertadores")) {
+    return "גביע ליברטדורס";
+  }
+  if (/\bmls\b/.test(lower)) {
+    return "MLS";
+  }
   if (lower.includes("פרמייר ליג") || lower.includes("premier league")) {
     return "פרמייר ליג";
   }
@@ -207,6 +219,62 @@ export function detectExplicitCompetitionBadge(text = "") {
     return "NBA";
   }
   return "";
+}
+
+/**
+ * Ground competition badge strictly against article text so LLM outputs can never attach
+ * false Champions League, Europa League, or Premier League badges onto World Cup or Championship items.
+ * @param {string} [badge=""]
+ * @param {string} [text=""]
+ * @param {string} [category="global-stories"]
+ * @returns {string}
+ */
+export function validateAndNormalizeCompetitionBadge(
+  badge = "",
+  text = "",
+  category = "global-stories"
+) {
+  const lower = String(text || "").toLowerCase();
+  const explicitBadge = detectExplicitCompetitionBadge(text);
+  const authoritativeExplicit = [
+    "ליגת האלופות",
+    "הליגה האירופית",
+    "קונפרנס ליג",
+    "גביע העולם",
+    "צ'מפיונשיפ",
+    "גביע ליברטדורס",
+    "MLS",
+  ];
+
+  if (authoritativeExplicit.includes(explicitBadge)) {
+    if (
+      category === "tottenham" &&
+      ["ליגת האלופות", "הליגה האירופית", "קונפרנס ליג", "הגביע האנגלי"].includes(explicitBadge)
+    ) {
+      return `טוטנהאם · ${explicitBadge}`;
+    }
+    return explicitBadge;
+  }
+
+  const trimmed = String(badge || "").trim();
+  const isHallucinatedUcl =
+    trimmed === "ליגת האלופות" &&
+    !/(?:ליגת האלופות|champions league|\bucl\b)/i.test(lower);
+  const isHallucinatedEuropa =
+    trimmed === "הליגה האירופית" &&
+    !/(?:ליגה האירופית|הליגה האירופית|europa league)/i.test(lower);
+  const isHallucinatedConf =
+    trimmed === "קונפרנס ליג" &&
+    !/(?:קונפרנס ליג|conference league)/i.test(lower);
+
+  if (isHallucinatedUcl || isHallucinatedEuropa || isHallucinatedConf || !trimmed) {
+    if (explicitBadge) return explicitBadge;
+    return category === "uefa-tournaments"
+      ? "כדורגל אירופי ועולמי"
+      : CATEGORY_LABELS[category] || "ספורט עולמי";
+  }
+
+  return trimmed;
 }
 
 /**
@@ -234,6 +302,9 @@ export function detectArticleKind(article) {
     "כל התוצאות",
     "ציוני המחזור",
     "open thread",
+    "nba buzz",
+    "latest news, including",
+    "עדכוני nba",
   ];
   if (explicitRoundupPatterns.some((p) => combined.includes(p))) {
     return "roundup_multi_event";
@@ -285,6 +356,7 @@ export function detectEventPhase(article) {
   // 1. Live in-progress tickers detected strictly from headline markers
   if (
     /^(?:חי\b|שידור חי|דקה \d+|מחצית|רבע \d+)/i.test(head) ||
+    /שידור חי/.test(head) ||
     /\((?:מחצית|דקה \d+|סיום חלקי)\)/i.test(head) ||
     /(?:^חי\s+ב[\u0590-\u05ffa-z0-9]+:|\b(?:live|ht|half[- ]?time)\b)/i.test(head)
   ) {
@@ -380,11 +452,25 @@ const WORLD_FOOTBALL_BADGES = new Set([
   "כדורגל אירופי ועולמי",
 ]);
 
+const ISRAELI_FOOTBALL_BADGES = new Set([
+  "ליגת העל",
+  "ליגה לאומית",
+  "גביע המדינה",
+  "נבחרת ישראל",
+]);
+
+const ISRAELI_BASKETBALL_BADGES = new Set([
+  "ליגת ווינר סל",
+  "ווינר סל",
+  "כדורסל ישראלי",
+]);
+
 /**
- * Normalize resolved category so all European & World football stories (Premier League,
- * La Liga, UCL, etc.) excluding dedicated Tottenham/Israeli football route to
- * `"uefa-tournaments"` (`כדורגל אירופי ועולמי`) instead of leaving that tab empty.
- * WHY: Keeps `"global-stories"` strictly for non-football/non-basketball global sports (F1, Tennis, WWE).
+ * Normalize resolved category so:
+ * - Israeli football badges (`ליגת העל`, `ליגה לאומית`, `גביע המדינה`, `נבחרת ישראל`) route to `"israeli-football"`;
+ * - European & World football (excluding dedicated Tottenham/Israeli football) routes to `"uefa-tournaments"`;
+ * - `"NBA"` routes to `"nba"`, `"יורוליג"`/`"יורוקאפ"` route to `"euroleague"`, and Israeli basketball routes to `"israeli-basketball"`.
+ * WHY: Prevents domestic Israeli leagues from leaking into `"uefa-tournaments"` and keeps `"global-stories"` strictly for other global sports (F1, Tennis, WWE).
  * @param {string} [sport="football"]
  * @param {string} [category="global-stories"]
  * @param {string} [competitionBadge=""]
@@ -396,10 +482,23 @@ export function normalizeStoryCategory(
   competitionBadge = ""
 ) {
   const safeCat = CATEGORY_LABELS[category] ? category : "global-stories";
-  const badgeLower = String(competitionBadge || "").trim().toLowerCase();
+  const badgeTrim = String(competitionBadge || "").trim();
+  const badgeLower = badgeTrim.toLowerCase();
 
+  if (ISRAELI_FOOTBALL_BADGES.has(badgeLower) && sport === "football" && safeCat !== "tottenham") {
+    return "israeli-football";
+  }
   if (sport === "football" && safeCat !== "tottenham" && safeCat !== "israeli-football") {
     return "uefa-tournaments";
+  }
+  if (badgeLower === "nba") {
+    return "nba";
+  }
+  if (["יורוליג", "יורוקאפ"].includes(badgeTrim)) {
+    return "euroleague";
+  }
+  if (ISRAELI_BASKETBALL_BADGES.has(badgeLower)) {
+    return "israeli-basketball";
   }
   if (safeCat === "global-stories" && WORLD_FOOTBALL_BADGES.has(badgeLower)) {
     return "uefa-tournaments";

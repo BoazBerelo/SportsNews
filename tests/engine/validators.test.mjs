@@ -24,6 +24,7 @@ import {
   buildStoryObject,
   determineStoryType,
   planFirestoreSyncDeletes,
+  suppressRoundupDuplicateStories,
 } from "../../src/scripts/fetchAndCluster.mjs";
 
 describe("Hebrew Script Purity Validator", () => {
@@ -47,6 +48,10 @@ describe("Hebrew Script Purity Validator", () => {
     const cyrillicRes = validateHebrewText("שחקן חיפה Дמיטרי כבש שער");
     assert.equal(cyrillicRes.valid, false);
     assert.ok(cyrillicRes.issues.some((msg) => msg.includes("Cyrillic")));
+
+    const thaiRes = validateHebrewText("קנדה ומקסיקו הבטיחו את מקומן בגביע המว הנשים");
+    assert.equal(thaiRes.valid, false);
+    assert.ok(thaiRes.issues.some((msg) => msg.includes("non-Hebrew/non-Latin")));
   });
 
   it("accepts clean Hebrew mixed with standalone English acronyms and hyphenated prefixes", () => {
@@ -279,6 +284,33 @@ describe("Story Schema Contract & buildStoryObject", () => {
       determineStoryType("מסע הקאמבק של המועדון הגדול באירופה", sevenParagraphs, 860, "en", "general"),
       "story"
     );
+    assert.equal(
+      determineStoryType(
+        "עדכוני NBA: וושינגטון פיטרה את המאמן בריאן קיף",
+        sevenParagraphs,
+        1300,
+        "en",
+        "general",
+        "roundup_multi_event"
+      ),
+      "breaking"
+    );
+
+    const dedupedRoundups = suppressRoundupDuplicateStories([
+      {
+        id: "cluster-single-wiz",
+        category: "nba",
+        articleKind: "single_event",
+        headline: "וושינגטון וויזארדס פיטרו את מאמן הקבוצה בריאן קיף",
+      },
+      {
+        id: "cluster-roundup-wiz",
+        category: "nba",
+        articleKind: "roundup_multi_event",
+        headline: "עדכוני NBA: וושינגטון וויזארדס פיטרו את המאמן בריאן קיף",
+      },
+    ]);
+    assert.deepEqual(dedupedRoundups.map((s) => s.id), ["cluster-single-wiz"]);
 
     const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
     const missingCheck = validateStoryContract(missingFields);

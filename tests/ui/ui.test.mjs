@@ -229,7 +229,7 @@ describe("Hero Image Top-Bias Framing (No Head Cropping)", () => {
 });
 
 describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
-  it("hydrates from /feeds/all.json CDN with v12 cache, breaking default view, and error guards", () => {
+  it("hydrates from /feeds/all.json CDN with v13 cache, breaking default view, and error guards", () => {
     const pageSource = fs.readFileSync(path.join(ROOT_DIR, "src/app/page.tsx"), "utf8");
     const serviceSource = fs.readFileSync(
       path.join(ROOT_DIR, "src/lib/firestoreService.ts"),
@@ -237,7 +237,7 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
     );
 
     assert.ok(pageSource.includes("getStoriesFromCdnFeed"));
-    assert.ok(pageSource.includes("sportpulse_cached_stories_v12"));
+    assert.ok(pageSource.includes("sportpulse_cached_stories_v13"));
     assert.ok(pageSource.includes('useState<FeedTab>("breaking")'));
     assert.equal(pageSource.includes("הכל כולל מבזקים"), false);
     assert.ok(pageSource.includes("INITIAL_LOAD_TIMEOUT_MS"));
