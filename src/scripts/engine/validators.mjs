@@ -11,6 +11,8 @@ export const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
 export const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
 const CJK_REGEX = /[\u3000-\u9fff\uff00-\uffef]/;
+const ARABIC_REGEX = /[\u0600-\u06ff]/;
+const CYRILLIC_REGEX = /[\u0400-\u04ff]/;
 // WHY: Catches broken model outputs like "אספיליקueta" while still allowing standalone acronyms like "NBA" or "ב-NBA".
 const MIXED_SCRIPT_INSIDE_WORD_REGEX = /[\u0590-\u05ff][a-zA-Z]|[a-zA-Z][\u0590-\u05ff]/;
 
@@ -80,7 +82,7 @@ const NON_FOOTBALL_TERMS = [
 ];
 
 /**
- * Validate Hebrew output string for CJK artifacts or mid-word Latin character corruption.
+ * Validate Hebrew output string for CJK/Arabic/Cyrillic artifacts or mid-word Latin corruption.
  * Allows clean acronyms/terms such as NBA, WSL, Tier 1, or hyphenated ב-NBA.
  * @param {string} text
  * @returns {{ valid: boolean, issues: string[] }}
@@ -91,6 +93,12 @@ export function validateHebrewText(text = "") {
   if (CJK_REGEX.test(str)) {
     issues.push("contains stray CJK/fullwidth characters");
   }
+  if (ARABIC_REGEX.test(str)) {
+    issues.push("contains stray Arabic characters inside Hebrew text");
+  }
+  if (CYRILLIC_REGEX.test(str)) {
+    issues.push("contains stray Cyrillic characters inside Hebrew text");
+  }
   if (MIXED_SCRIPT_INSIDE_WORD_REGEX.test(str)) {
     issues.push("contains mixed Latin/Hebrew characters glued inside a single token");
   }
@@ -98,13 +106,13 @@ export function validateHebrewText(text = "") {
 }
 
 /**
- * Deterministically strip stray CJK glyphs and collapse repeated whitespace.
+ * Deterministically strip stray CJK/Arabic/Cyrillic glyphs and collapse repeated whitespace.
  * @param {string} text
  * @returns {string}
  */
 export function sanitizeHebrewText(text = "") {
   return String(text || "")
-    .replace(/[\u3000-\u9fff\uff00-\uffef]+/g, "")
+    .replace(/[\u3000-\u9fff\uff00-\uffef\u0600-\u06ff\u0400-\u04ff]+/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }

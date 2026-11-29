@@ -451,16 +451,17 @@ Pairs: ${JSON.stringify(promptPairs)}`;
 }
 
 /**
- * Cap cluster size cleanly (max 8 sources, max 2 per publisher), prune obsolete live/pre-match
- * articles once a final result exists (A1), prioritize clear final-result Hebrew headlines over
- * vague clickbait or stale previews, and record the earliest independent source (`originSourceName`).
+ * Cap cluster size cleanly (max 8 sources, strictly 1 article per publisher to prevent duplicate
+ * same-outlet pills in one card), prune obsolete live/pre-match articles once a final result exists (A1),
+ * prioritize clear final-result Hebrew headlines over vague clickbait or stale previews,
+ * and record the earliest independent source (`originSourceName`).
  * @param {object[]} clusterArticles
  * @param {{ maxTotal?: number, maxPerSource?: number }} [opts]
  * @returns {{ articles: object[], originSourceName: string, independentSourceCount: number }}
  */
 export function applyClusterCapsAndOrigin(
   clusterArticles,
-  { maxTotal = 8, maxPerSource = 2 } = {}
+  { maxTotal = 8, maxPerSource = 1 } = {}
 ) {
   const byEarliest = [...clusterArticles].sort(
     (a, b) => (a.pubDateTimestamp || Date.now()) - (b.pubDateTimestamp || Date.now())

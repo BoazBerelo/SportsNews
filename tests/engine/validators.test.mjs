@@ -39,6 +39,16 @@ describe("Hebrew Script Purity Validator", () => {
     assert.ok(res.issues.some((msg) => msg.includes("mixed Latin/Hebrew")));
   });
 
+  it("rejects stray Arabic and Cyrillic glyphs inside Hebrew text such as טوني פוליס", () => {
+    const arabicRes = validateHebrewText("לקראת משחק ארסנל, טوني פוליס מנתח");
+    assert.equal(arabicRes.valid, false);
+    assert.ok(arabicRes.issues.some((msg) => msg.includes("Arabic")));
+
+    const cyrillicRes = validateHebrewText("שחקן חיפה Дמיטרי כבש שער");
+    assert.equal(cyrillicRes.valid, false);
+    assert.ok(cyrillicRes.issues.some((msg) => msg.includes("Cyrillic")));
+  });
+
   it("accepts clean Hebrew mixed with standalone English acronyms and hyphenated prefixes", () => {
     const res = validateHebrewText("דני אבדיה מככב ב-NBA · Tier 1 · WSL");
     assert.equal(res.valid, true);
@@ -173,12 +183,13 @@ describe("Universal Story Gravity & Anti-Monoculture Diversity Cap", () => {
 });
 
 describe("Cluster Caps, Origin Tracking & Synthesis Milestone Cost Control", () => {
-  it("caps clusters at 8 articles total, 2 per publisher, and records earliest originSourceName", () => {
+  it("caps clusters at 8 articles total, strictly 1 per publisher, and records earliest originSourceName", () => {
     const baseTs = Date.UTC(2026, 10, 26, 8, 0, 0);
     const clusterArticles = [
       { sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "BBC 1", originalUrl: "https://bbc.co.uk/1", pubDateTimestamp: baseTs + 30000, wordCount: 400 },
       { sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "BBC 2", originalUrl: "https://bbc.co.uk/2", pubDateTimestamp: baseTs + 40000, wordCount: 380 },
-      { sourceId: "bbc", sourceName: "BBC Sport", sourceLang: "en", headline: "BBC 3", originalUrl: "https://bbc.co.uk/3", pubDateTimestamp: baseTs + 50000, wordCount: 360 },
+      { sourceId: "ynet", sourceName: "Ynet ספורט", sourceLang: "he", headline: "Ynet 1", originalUrl: "https://ynet.co.il/1", pubDateTimestamp: baseTs + 50000, wordCount: 360 },
+      { sourceId: "ynet", sourceName: "Ynet ספורט", sourceLang: "he", headline: "Ynet 2", originalUrl: "https://ynet.co.il/2", pubDateTimestamp: baseTs + 45000, wordCount: 320 },
       { sourceId: "guardian", sourceName: "The Guardian", sourceLang: "en", headline: "Guardian 1", originalUrl: "https://guardian.com/1", pubDateTimestamp: baseTs + 20000, wordCount: 500 },
       { sourceId: "skysports", sourceName: "Sky Sports", sourceLang: "en", headline: "Sky 1", originalUrl: "https://skysports.com/1", pubDateTimestamp: baseTs + 60000, wordCount: 350 },
       { sourceId: "footballlondon", sourceName: "Football.London", sourceLang: "en", headline: "FL 1", originalUrl: "https://fl.co.uk/1", pubDateTimestamp: baseTs + 70000, wordCount: 340 },
@@ -194,7 +205,9 @@ describe("Cluster Caps, Origin Tracking & Synthesis Milestone Cost Control", () 
     assert.equal(result.articles.length, 8);
 
     const bbcCount = result.articles.filter((a) => a.sourceId === "bbc").length;
-    assert.ok(bbcCount <= 2, `Expected max 2 articles per publisher, got ${bbcCount}`);
+    const ynetCount = result.articles.filter((a) => a.sourceId === "ynet").length;
+    assert.ok(bbcCount <= 1, `Expected max 1 article per publisher (BBC), got ${bbcCount}`);
+    assert.equal(ynetCount, 1, `Expected strictly 1 Ynet article in cluster, got ${ynetCount}`);
     assert.equal(result.independentSourceCount, new Set(result.articles.map((a) => a.sourceId)).size);
   });
 

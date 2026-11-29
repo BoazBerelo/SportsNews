@@ -333,7 +333,7 @@ export function detectSubEventType(article, eventPhase = "general") {
   const headAndLead = `${article?.headline || ""} ${String(article?.excerpt || "").slice(0, 140)}`;
 
   if (
-    /(?:אבנים|סלעים|אוטובוס|שמשות|רימון|אלימות|מהומה|עימותים בין|התנכלו|קטטה|נדחף על ידי אוהד|shoved by fan|clashes|riot|attacked)/i.test(
+    /(?:אבנים|סלעים|אוטובוס|שמשות|רימון|אלימות|מהומה|עימותים בין|התנכלו|קטטה|תקפו|תקיפה|הותקף|הותקפו|תוקפים|נדחף על ידי אוהד|shoved by fan|clashes|riot|attacked)/i.test(
       headAndLead
     )
   ) {
@@ -367,12 +367,54 @@ export function detectSubEventType(article, eventPhase = "general") {
   return "general_news";
 }
 
+const WORLD_FOOTBALL_BADGES = new Set([
+  "לה ליגה",
+  "פרמייר ליג",
+  "סרייה a",
+  "בונדסליגה",
+  "ליגת האלופות",
+  "הליגה האירופית",
+  "קונפרנס ליג",
+  "גביע ליברטדורס",
+  "mls",
+  "כדורגל אירופי ועולמי",
+]);
+
+/**
+ * Normalize resolved category so all European & World football stories (Premier League,
+ * La Liga, UCL, etc.) excluding dedicated Tottenham/Israeli football route to
+ * `"uefa-tournaments"` (`כדורגל אירופי ועולמי`) instead of leaving that tab empty.
+ * WHY: Keeps `"global-stories"` strictly for non-football/non-basketball global sports (F1, Tennis, WWE).
+ * @param {string} [sport="football"]
+ * @param {string} [category="global-stories"]
+ * @param {string} [competitionBadge=""]
+ * @returns {string}
+ */
+export function normalizeStoryCategory(
+  sport = "football",
+  category = "global-stories",
+  competitionBadge = ""
+) {
+  const safeCat = CATEGORY_LABELS[category] ? category : "global-stories";
+  const badgeLower = String(competitionBadge || "").trim().toLowerCase();
+
+  if (sport === "football" && safeCat !== "tottenham" && safeCat !== "israeli-football") {
+    return "uefa-tournaments";
+  }
+  if (safeCat === "global-stories" && WORLD_FOOTBALL_BADGES.has(badgeLower)) {
+    return "uefa-tournaments";
+  }
+  return safeCat;
+}
+
 /**
  * Pure structural deterministic event extractor (safe fallback when Gemini is unavailable
  * and baseline for offline tests). Contains ZERO hardcoded clubs or players.
  * @param {object} article
  * @returns {{
  *   articleKind: "single_event"|"roundup_multi_event"|"feature_opinion",
+ *   eventPhase: "pre_match"|"live"|"final_result"|"aftermath"|"general",
+ *   subEventType: "match_coverage"|"fan_violence_incident"|"injury_report"|"off_pitch_drama"|"transfer_contract"|"general_news",
  *   sport: "football"|"basketball"|"tennis"|"other",
  *   gender: "men"|"women",
  *   category: string,
@@ -546,6 +588,11 @@ export function mapExtractionBatchItems(items, batch) {
         people
       );
 
+      const rawCategory = CATEGORY_LABELS[item.category] ? item.category : undefined;
+      const normalizedCategory = rawCategory
+        ? normalizeStoryCategory(item.sport, rawCategory, item.competitionBadge)
+        : undefined;
+
       extractedById.set(art.id, {
         isOffTopicOrBetting: Boolean(item.isOffTopicOrBetting),
         articleKind: item.articleKind,
@@ -553,7 +600,7 @@ export function mapExtractionBatchItems(items, batch) {
         subEventType: VALID_SUB_EVENT_TYPES.has(item.subEventType) ? item.subEventType : undefined,
         sport: item.sport,
         gender: item.gender,
-        category: CATEGORY_LABELS[item.category] ? item.category : undefined,
+        category: normalizedCategory,
         competitionBadge: item.competitionBadge,
         entityKeys,
         people,
@@ -629,6 +676,8 @@ For each item return:
 - "gender": "men" | "women"
 - "category": strictly one of ["tottenham","israeli-football","uefa-tournaments","israeli-basketball","euroleague","nba","global-stories"].
   * Use "tottenham" ONLY if the article is genuinely about Tottenham Hotspur! Never assign "tottenham" to Chelsea, Man Utd, or Arsenal news even if feedHint="tottenham".
+  * Use "uefa-tournaments" for ALL European & World Football (Premier League, La Liga, Serie A, Bundesliga, Champions/Europa/Conference League, MLS, Copa Libertadores, World Cup — every football story NOT Tottenham or Israeli football)!
+  * Use "global-stories" ONLY for non-football, non-basketball global sports (Formula 1, Tennis, MMA/UFC, WWE, Athletics, Olympics) — NEVER for Premier League or La Liga!
   * Israeli football clubs in Europa/Conference League may use "uefa-tournaments" or "israeli-football" consistently with the competitionBadge.
 - "competitionBadge": crisp Hebrew label of the ACTUAL competition covered today (e.g. "ליגת האלופות", "הליגה האירופית", "קונפרנס ליג", "פרמייר ליג", "לה ליגה", "ליגת העל", "נבחרת ישראל", "טוטנהאם · פרמייר ליג", "NBA", "יורוליג", "ליגת ווינר סל", "טניס עולמי", "ספורט עולמי").
   * CRITICAL: For Champions League / UCL / Europa League / Conference League ties, ALWAYS use "ליגת האלופות" / "הליגה האירופית" / "קונפרנס ליג" — NEVER "פרמייר ליג", "לה ליגה", or "NBA"!

@@ -16,26 +16,27 @@ This document describes the modular news ingestion, deduplication, synthesis, an
 3. **Zero-Hardcoding Atomic Event Extraction (`extractEvent.mjs` + `geminiClient.mjs`):**
    - Contains **zero** hardcoded club rosters or player tables.
    - Structural fallback helpers determine `articleKind` (`single_event`, `roundup_multi_event`, `feature_opinion`), `detectExplicitCompetitionBadge()` (continental UEFA tournaments always take precedence over domestic league names), and sport/gender context.
-   - `extractArticleEventsWithGemini()` calls `callGeminiJson()` in paced 12-article batches with jittered backoff retries to dynamically extract `category`, `competitionBadge`, `entityKeys` (`{sport}:{gender}:{club}`), `people`, `isOffTopicOrBetting`, and normalized English event fingerprints. Failed items enter `pending_ai` for incremental retry.
-4. **Two-Stage Clustering (`clusterEngine.mjs`):**
-   - **Structural Gate (`canArticlesPotentiallyMerge`):** Strictly blocks merges if either article is `roundup_multi_event`, if `sport` or `gender` differs (`men !== women`), or if publication gap exceeds 36 hours.
+   - `extractArticleEventsWithGemini()` calls `callGeminiJson()` in paced 8-article batches keyed by immutable `id` to dynamically extract `category`, `competitionBadge`, `eventPhase`, `subEventType`, `entityKeys` (`{sport}:{gender}:{club}`), `people`, `isOffTopicOrBetting`, and normalized English event fingerprints, followed by `normalizeStoryCategory()` so all non-Tottenham/non-Israeli world football routes cleanly to `uefa-tournaments`. Failed items enter `pending_ai` for incremental retry.
+4. **Two-Stage Clustering & Lifecycle Pruning (`clusterEngine.mjs`):**
+   - **Structural Gate (`canArticlesPotentiallyMerge`):** Strictly blocks merges if either article is `roundup_multi_event`, if `sport` or `gender` differs (`men !== women`), if `subEventType` isolates an off-pitch incident (`fan_violence_incident`, `injury_report`, `off_pitch_drama`, `transfer_contract`), or if publication gap exceeds 36 hours.
    - **Stage A (Candidate Search):** Dense `gemini-embedding-001` cosine similarity (or normalized atomic-event fingerprint similarity offline).
-   - **Stage B (Pairwise `YES / NO` Judge):** Evaluates shortlisted candidate pairs in 40-pair chunks via `callGeminiJson()`, then runs Union-Find with anti-snowball verification and `applyClusterCapsAndOrigin` (max 8 sources, max 2 per outlet).
+   - **Stage B (Pairwise `YES / NO` Judge):** Evaluates shortlisted candidate pairs in 20-pair `pairKey`-keyed chunks via `callGeminiJson()`, then runs Union-Find with anti-snowball verification and `applyClusterCapsAndOrigin` (max 8 sources, strictly max 1 article per publisher, obsolete `live`/`pre_match` pruning on finished matches).
 5. **League-Agnostic Ranking (`rankingEngine.mjs`):**
    - `computeStoryGravity()` scores independent consensus, Tier 1 presence, editorial depth, gentle locale affinity, and recency decay — without static league bias.
    - `applyDiversityCap()` prevents any single category from occupying more than 3 of the top 10 default slots.
 6. **Grounded Hebrew Synthesis & Self-Healing (`synthesizeHebrew.mjs` & `validators.mjs`):**
-   - Synthesizes grounded `headline`, `summary`, and `tldrBullets` in 12-story batches (gated by `shouldRefreshSynthesis()` on `1 -> 2 -> 4 -> 8` cluster milestones) using `SPORTS_GLOSSARY_HE`.
-   - `validateHebrewText()` detects CJK glyphs or mixed Latin/Hebrew characters glued inside a token, triggering automatic repair retries.
+   - Synthesizes grounded `headline`, `summary`, and `tldrBullets` in 6-story immutable-`id` batches (gated by `shouldRefreshSynthesis()` on `1 -> 2 -> 4 -> 8` cluster milestones or lifecycle transitions) using context-filtered glossary terms and `verifyGroundedHebrewOutput()` to block ghost-club or scoreline hallucinations.
+   - `validateHebrewText()` detects CJK, Arabic, Cyrillic, or mixed Latin/Hebrew characters glued inside a token, triggering automatic repair retries.
 7. **Atomic Mirror Persistence & Instant CDN Startup:**
-   - `planFirestoreSyncDeletes()` turns healthy runs (`validFinalStories.length >= minFreshGuard`) into an exact 1:1 mirror of `validFinalStories`, purging all superseded same-version cluster IDs (`schemaVersion: 9`) alongside expired docs via atomic `writeBatch` chunks.
+   - `planFirestoreSyncDeletes()` turns healthy runs (`validFinalStories.length >= minFreshGuard`) into an exact 1:1 mirror of `validFinalStories`, purging all superseded same-version cluster IDs (`schemaVersion: 12`) alongside expired docs via atomic `writeBatch` chunks.
    - Exports lightweight JSON snapshots to `public/feeds/all.json` and `public/feeds/{category}.json` (`gitignored`), which `src/app/page.tsx` hydrates immediately on startup via `getStoriesFromCdnFeed()` before syncing live Firestore updates in the background.
 
 ---
 
 ## 2. Running QA Verification
 
-- Full Engine + UI QA suite: `npm test`
+- Full Engine + UI + Live Production Feed QA suite: `npm test`
 - Engine & Golden Test Suite only: `npm run test:engine`
 - UI & Contract QA only: `npm run test:ui`
+- Real built feed audit (`out/feeds/all.json`, zero mocks): `npm run test:live`
 - Live pipeline execution: `node src/scripts/fetchAndCluster.mjs`

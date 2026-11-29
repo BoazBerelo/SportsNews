@@ -46,6 +46,7 @@ import {
   extractEventDeterministic,
   extractArticleEventsWithGemini,
   canonicalizeEntityKeys,
+  normalizeStoryCategory,
 } from "./engine/extractEvent.mjs";
 import { DEFAULT_GEMINI_MODELS, SYNTHESIS_GEMINI_MODELS } from "./engine/geminiClient.mjs";
 import {
@@ -85,8 +86,8 @@ const firebaseConfig = {
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
-const SCHEMA_VERSION = 11;
-const EXTRACTION_VERSION = 7;
+const SCHEMA_VERSION = 12;
+const EXTRACTION_VERSION = 8;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -553,7 +554,6 @@ export function buildStoryObject(rawGroup) {
   const majorityCat = [...catCounts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
   const baseClassArt = cleanedArticles.find((a) => a.category === majorityCat) || primary;
 
-  const finalCategory = CATEGORY_LABELS[baseClassArt.category] ? baseClassArt.category : "global-stories";
   // WHY: Prefer explicit continental tournament badges (UCL/Europa/Conference) over domestic
   // league labels when a multi-source cluster discusses a European competition tie.
   const EUROPEAN_TOURNAMENT_BADGES = ["ליגת האלופות", "הליגה האירופית", "קונפרנס ליג"];
@@ -561,7 +561,12 @@ export function buildStoryObject(rawGroup) {
     EUROPEAN_TOURNAMENT_BADGES.includes(a.competitionBadge)
   );
   const finalBadge =
-    tournamentArt?.competitionBadge || baseClassArt.competitionBadge || CATEGORY_LABELS[finalCategory];
+    tournamentArt?.competitionBadge || baseClassArt.competitionBadge || CATEGORY_LABELS[baseClassArt.category];
+  const finalCategory = normalizeStoryCategory(
+    baseClassArt.sport,
+    baseClassArt.category,
+    finalBadge
+  );
   const maxWordCount = Math.max(...cleanedArticles.map((a) => a.wordCount || 0));
   const finalStoryType = primary.storyType || "breaking";
   const latestTs = Math.max(...cleanedArticles.map((a) => a.pubDateTimestamp || Date.now()));
@@ -576,7 +581,7 @@ export function buildStoryObject(rawGroup) {
   const deterministicKey =
     entityKeys[0] || primary.eventFingerprintEn || primary.headline;
   const storyId = `cluster-${makeHash(
-    `${finalCategory}:${deterministicKey}:${String(primary.originalUrl || "").slice(0, 60)}`
+    `${finalCategory}:${deterministicKey}:${primary.id || primary.originalUrl || ""}`
   )}`;
 
   const sanitizedArticles = cleanedArticles.map((a) => {
@@ -1107,8 +1112,8 @@ export async function run() {
       if (aiExt.sport) art.sport = aiExt.sport;
       if (aiExt.gender) art.gender = aiExt.gender;
       if (aiExt.category) {
-        art.category = aiExt.category;
-        art.categoryLabel = CATEGORY_LABELS[aiExt.category] || art.categoryLabel;
+        art.category = normalizeStoryCategory(art.sport, aiExt.category, aiExt.competitionBadge);
+        art.categoryLabel = CATEGORY_LABELS[art.category] || art.categoryLabel;
       }
       art.storyType = determineStoryType(
         art.headline,
