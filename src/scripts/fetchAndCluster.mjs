@@ -42,11 +42,12 @@ import {
   validateStoryContract,
 } from "./engine/validators.mjs";
 import {
+  detectEventPhase,
   extractEventDeterministic,
   extractArticleEventsWithGemini,
   canonicalizeEntityKeys,
 } from "./engine/extractEvent.mjs";
-import { DEFAULT_GEMINI_MODELS } from "./engine/geminiClient.mjs";
+import { DEFAULT_GEMINI_MODELS, SYNTHESIS_GEMINI_MODELS } from "./engine/geminiClient.mjs";
 import {
   computeEmbeddingsWithGemini,
   findCandidatePairs,
@@ -54,6 +55,7 @@ import {
   clusterExtractedArticles,
   applyClusterCapsAndOrigin,
   shouldRefreshSynthesis,
+  suppressSupersededPreMatchClusters,
 } from "./engine/clusterEngine.mjs";
 import { applyDiversityCap } from "./engine/rankingEngine.mjs";
 import { synthesizeClustersWithGemini } from "./engine/synthesizeHebrew.mjs";
@@ -83,8 +85,8 @@ const firebaseConfig = {
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
-const SCHEMA_VERSION = 10;
-const EXTRACTION_VERSION = 6;
+const SCHEMA_VERSION = 11;
+const EXTRACTION_VERSION = 7;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -493,32 +495,46 @@ async function fetchFullArticleDetails(url, sourceId) {
 }
 
 /**
- * Determine whether an article qualifies as a magazine feature (`story`) or breaking update.
+ * Determine whether an article qualifies as a genuine in-depth magazine feature (`story`)
+ * rather than breaking news (`breaking`), enforcing the raised V2 depth threshold.
+ * WHY: Prevents routine match recaps and pre-match previews (~500-750 words) from polluting
+ * the "כתבות עומק" tab (A4: 800+ words general deep features, or 650+ explicit editorials).
  * @param {string} headline
  * @param {string[]} paragraphs
  * @param {number} wordCount
  * @param {string} sourceLang
+ * @param {string} [eventPhase="general"]
  * @returns {"story" | "breaking"}
  */
-export function determineStoryType(headline, paragraphs, wordCount, sourceLang) {
+export function determineStoryType(
+  headline,
+  paragraphs,
+  wordCount,
+  sourceLang,
+  eventPhase = "general"
+) {
   const h = (headline || "").toLowerCase();
+  const safeParagraphs = Array.isArray(paragraphs) ? paragraphs : [];
   const isEditorial = [
     "טור דעה", "טור:", "פרשנות", "ניתוח", "ריאיון", "ראיון", "פרופיל",
     "מאחורי הקלעים", "long read", "in-depth", "analysis", "feature", "opinion", "column",
   ].some((kw) => h.includes(kw));
 
-  if (sourceLang === "he") {
-    if (wordCount >= 520 && paragraphs.length >= 6) return "story";
-    if (isEditorial && wordCount >= 350) return "story";
+  const isMatchTickerOrRecap = ["live", "final_result", "pre_match"].includes(eventPhase);
+  if (isMatchTickerOrRecap) {
+    if (isEditorial && wordCount >= 800 && safeParagraphs.length >= 7) {
+      return "story";
+    }
     return "breaking";
   }
-  if (wordCount >= 650 && paragraphs.length >= 6) return "story";
-  if (isEditorial && wordCount >= 380) return "story";
+
+  if (wordCount >= 800 && safeParagraphs.length >= 7) return "story";
+  if (isEditorial && wordCount >= 650 && safeParagraphs.length >= 6) return "story";
   return "breaking";
 }
 
 /**
- * Assemble a canonical Story document compliant with the Story Data Contract.
+ * Assemble a canonical Story document compliant with the Engine V2 Story Data Contract.
  * @param {object[]} rawGroup
  * @returns {object}
  */
@@ -526,8 +542,7 @@ export function buildStoryObject(rawGroup) {
   const { articles: cleanedArticles, originSourceName, independentSourceCount } =
     applyClusterCapsAndOrigin(rawGroup);
 
-  const hebrewArticle = cleanedArticles.find((a) => a.sourceLang === "he");
-  const primary = hebrewArticle || cleanedArticles[0];
+  const primary = cleanedArticles[0];
   const withImage = cleanedArticles.find((a) => a.imageUrl) || primary;
 
   // Majority vote on context-derived category prevents a single outlier article from hijacking the cluster
@@ -548,7 +563,7 @@ export function buildStoryObject(rawGroup) {
   const finalBadge =
     tournamentArt?.competitionBadge || baseClassArt.competitionBadge || CATEGORY_LABELS[finalCategory];
   const maxWordCount = Math.max(...cleanedArticles.map((a) => a.wordCount || 0));
-  const finalStoryType = cleanedArticles.some((a) => a.storyType === "story") ? "story" : "breaking";
+  const finalStoryType = primary.storyType || "breaking";
   const latestTs = Math.max(...cleanedArticles.map((a) => a.pubDateTimestamp || Date.now()));
 
   const entityKeys = canonicalizeEntityKeys(
@@ -581,6 +596,8 @@ export function buildStoryObject(rawGroup) {
       originalUrl: a.originalUrl,
       contentParagraphs: a.contentParagraphs,
       wordCount: a.wordCount || 0,
+      eventPhase: a.eventPhase || "general",
+      subEventType: a.subEventType || "general_news",
     };
   });
 
@@ -598,6 +615,9 @@ export function buildStoryObject(rawGroup) {
     competitionBadge: finalBadge,
     storyType: finalStoryType,
     articleKind,
+    eventPhase: primary.eventPhase || "general",
+    subEventType: primary.subEventType || "general_news",
+    primaryArticleId: primary.id,
     entityKeys,
     tldrBullets: [],
     originSourceName,
@@ -900,11 +920,13 @@ export async function run() {
               publishedAt: formatIsraelTime(resolvedTs),
               ...cached.extraction,
             });
+            art.eventPhase = art.eventPhase || detectEventPhase(art);
             art.storyType = determineStoryType(
               art.headline,
               art.contentParagraphs,
               art.wordCount,
-              art.sourceLang
+              art.sourceLang,
+              art.eventPhase
             );
             if (now - art.pubDateTimestamp > MAX_STORY_AGE_MS) {
               art.skipReason = "cached article > 3d";
@@ -964,11 +986,14 @@ export async function run() {
           return;
         }
 
+        // Baseline deterministic extraction (guaranteed safe fallback even if AI fails)
+        Object.assign(art, extractEventDeterministic(art));
         art.storyType = determineStoryType(
           art.headline,
           art.contentParagraphs,
           art.wordCount,
-          art.sourceLang
+          art.sourceLang,
+          art.eventPhase
         );
         if (now - art.pubDateTimestamp > MAX_STORY_AGE_MS) {
           art.skipReason = "expired article (>3d)";
@@ -979,8 +1004,6 @@ export async function run() {
           return;
         }
 
-        // Baseline deterministic extraction (guaranteed safe fallback even if AI fails)
-        Object.assign(art, extractEventDeterministic(art));
         freshOrPendingArticles.push(art);
       })
     );
@@ -1008,7 +1031,14 @@ export async function run() {
     if (now - resolvedTs > MAX_STORY_AGE_MS) continue;
     const paragraphs = cached.contentParagraphs || [cached.excerpt || cached.headline];
     const wordCount = cached.wordCount || 120;
-    const storyType = determineStoryType(cached.headline, paragraphs, wordCount, cached.sourceLang || "en");
+    const cachedPhase = cached.extraction.eventPhase || detectEventPhase(cached);
+    const storyType = determineStoryType(
+      cached.headline,
+      paragraphs,
+      wordCount,
+      cached.sourceLang || "en",
+      cachedPhase
+    );
     if (storyType !== "story") continue;
 
     const meta = getSourceMeta(cached.sourceId);
@@ -1061,12 +1091,32 @@ export async function run() {
         art.skipReason = "ai off-topic / betting odds";
       }
       if (aiExt.articleKind) art.articleKind = aiExt.articleKind;
+      // Preserve explicit deterministic live tickers / final scorelines when present, else adopt AI phase
+      const detPhase = art.eventPhase || detectEventPhase(art);
+      if (detPhase === "live" || detPhase === "final_result") {
+        art.eventPhase = detPhase;
+      } else if (aiExt.eventPhase) {
+        art.eventPhase = aiExt.eventPhase;
+      }
+      const detSub = art.subEventType || "general_news";
+      if (detSub !== "general_news" && detSub !== "match_coverage") {
+        art.subEventType = detSub;
+      } else if (aiExt.subEventType) {
+        art.subEventType = aiExt.subEventType;
+      }
       if (aiExt.sport) art.sport = aiExt.sport;
       if (aiExt.gender) art.gender = aiExt.gender;
       if (aiExt.category) {
         art.category = aiExt.category;
         art.categoryLabel = CATEGORY_LABELS[aiExt.category] || art.categoryLabel;
       }
+      art.storyType = determineStoryType(
+        art.headline,
+        art.contentParagraphs,
+        art.wordCount,
+        art.sourceLang,
+        art.eventPhase
+      );
       // WHY: Explicit continental tournament badges (UCL/Europa/Conference) detected from article text
       // must never be downgraded to domestic leagues (e.g. Premier League) by model output.
       if (isDetTournamentBadge) {
@@ -1119,6 +1169,8 @@ export async function run() {
         aiStatus: extractedById.has(art.id) ? "done" : "pending_ai",
         extraction: {
           articleKind: art.articleKind,
+          eventPhase: art.eventPhase || "general",
+          subEventType: art.subEventType || "general_news",
           sport: art.sport,
           gender: art.gender,
           category: art.category,
@@ -1160,7 +1212,10 @@ export async function run() {
   }
 
   const clusters = clusterExtractedArticles(validArticles, verifiedPairs);
-  const builtStories = clusters.map((cl) => buildStoryObject(cl));
+  const builtStories = suppressSupersededPreMatchClusters(
+    clusters.map((cl) => buildStoryObject(cl)),
+    now
+  );
 
   // 6. League-Agnostic Universal Story Gravity Ranking + Diversity Cap
   const rankedStories = applyDiversityCap(builtStories, { topN: 10, maxPerCategory: 3, now });
@@ -1182,7 +1237,7 @@ export async function run() {
     console.warn("Could not load existing stories before synthesis:", err.message);
   }
 
-  // 7. Grounded Hebrew Synthesis & Self-Healing Script Validator (gated by cluster growth milestones)
+  // 7. Grounded Hebrew Synthesis & Self-Healing Script Validator (gated by lifecycle & milestone changes)
   const storiesToSynthesize = [];
   for (const st of curatedStories) {
     const prev = existingStoriesById.get(st.id);
@@ -1191,11 +1246,19 @@ export async function run() {
       prev.schemaVersion === SCHEMA_VERSION &&
       typeof prev.summary === "string" &&
       prev.summary.length > 10 &&
+      /[\u0590-\u05ff]/.test(prev.summary) &&
       Array.isArray(prev.tldrBullets) &&
       prev.tldrBullets.length > 0;
     const prevCount = prev?.independentSourceCount || prev?.articles?.length || 0;
     const nextCount = st.independentSourceCount || st.articles?.length || 1;
-    const statusChanged = prev ? prev.storyType !== st.storyType : false;
+    const statusChanged = Boolean(
+      prev &&
+        (prev.storyType !== st.storyType ||
+          prev.eventPhase !== st.eventPhase ||
+          prev.primaryArticleId !== st.primaryArticleId ||
+          (st.eventPhase === "final_result" &&
+            /^(?:חי\b|דקה \d+)|באה לטיול|לקראת/.test(prev.headline || "")))
+    );
 
     if (hasPrevSynth && !shouldRefreshSynthesis(prevCount, nextCount, statusChanged)) {
       st.headline = prev.headline || st.headline;
@@ -1211,7 +1274,7 @@ export async function run() {
     const synthResult = await synthesizeClustersWithGemini(
       storiesToSynthesize,
       GEMINI_API_KEY,
-      GEMINI_MODEL_CASCADE
+      SYNTHESIS_GEMINI_MODELS
     );
     repairedCount = synthResult.repairedCount;
   }

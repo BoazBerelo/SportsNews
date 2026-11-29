@@ -11,6 +11,25 @@ import { callGeminiJson, DEFAULT_GEMINI_MODELS } from "./geminiClient.mjs";
 
 const SPORTS_ASCII_REGEX = /^[a-z0-9\s'-]+$/i;
 
+/** Canonical match/news lifecycle stages used to supersede stale previews and live tickers. */
+export const VALID_EVENT_PHASES = new Set([
+  "pre_match",
+  "live",
+  "final_result",
+  "aftermath",
+  "general",
+]);
+
+/** Fine-grained sub-event classes separating incidents/injuries from match recaps. */
+export const VALID_SUB_EVENT_TYPES = new Set([
+  "match_coverage",
+  "fan_violence_incident",
+  "injury_report",
+  "off_pitch_drama",
+  "transfer_contract",
+  "general_news",
+]);
+
 // WHY: Reject generic league/sport slugs if Gemini mistakenly places them inside club `entityKeys`,
 // without maintaining any static player or club list.
 const GENERIC_NON_CLUB_ENTITY_SLUGS = new Set([
@@ -251,6 +270,104 @@ export function detectArticleKind(article) {
 }
 
 /**
+ * Detect structural match/event lifecycle phase (`live`, `final_result`, `aftermath`,
+ * `pre_match`, or `general`) from headline and lead without club hardcoding.
+ * WHY: Ensures finished match recaps (`1:3`) always replace stale pre-match previews
+ * and mid-game live tickers (`מחצית 2`) in both cluster headers and standalone suppression.
+ * @param {{ headline?: string, excerpt?: string }} article
+ * @returns {"pre_match"|"live"|"final_result"|"aftermath"|"general"}
+ */
+export function detectEventPhase(article) {
+  const head = String(article?.headline || "").trim();
+  const excerpt = String(article?.excerpt || "").trim();
+  const headAndLead = `${head} ${excerpt.slice(0, 140)}`;
+
+  // 1. Live in-progress tickers detected strictly from headline markers
+  if (
+    /^(?:חי\b|שידור חי|דקה \d+|מחצית|רבע \d+)/i.test(head) ||
+    /\((?:מחצית|דקה \d+|סיום חלקי)\)/i.test(head) ||
+    /(?:^חי\s+ב[\u0590-\u05ffa-z0-9]+:|\b(?:live|ht|half[- ]?time)\b)/i.test(head)
+  ) {
+    return "live";
+  }
+
+  // 2. Final scorelines and match results take priority over preview phrasing in quotes
+  if (
+    /(?:ניצחה|ניצח|גברה|הביסה|הובסו?|הפסידה|סיימה בתיקו|הודחה|הודחו|חזרה לפסגה עם|\bdefeated\b|\bbeats?\b|\bwin over\b|\bloss to\b|\bdumps\b|\bends.*wait\b|\bnightmare.*debut\b|\bthrashing\b)/i.test(
+      headAndLead
+    ) ||
+    /(?:^|[\s,(])\d{1,3}:\d{1,3}(?:[\s),.]|$).*(?:על|מול|נגד|\bover\b|\bagainst\b)/i.test(head)
+  ) {
+    return "final_result";
+  }
+
+  // 3. Explicit post-match reaction/interview aftermath
+  if (
+    /(?:הודה|הגיב|לאחר ההפסד|אחרי ההפסד|אחרי הניצחון|אחרי המשחק|\badmits\b|\bfollowing.*loss\b|\bafter.*defeat\b|\breacts\b)/i.test(
+      headAndLead
+    )
+  ) {
+    return "aftermath";
+  }
+
+  // 4. Pre-match preview cues
+  if (
+    /(?:לקראת|מתכוננת|מוכן לבכורה|עשוי לפתוח|בסגל למשחק|צפוי לפתוח|באה לטיול|הדרבי.*חוזר|סופרת לאחור|תתארח אצל|\bpreview\b|\bcould miss\b|\bahead of\b|\bprepares for\b|\bready for debut\b)/i.test(
+      headAndLead
+    )
+  ) {
+    return "pre_match";
+  }
+
+  return "general";
+}
+
+/**
+ * Classify fine-grained incident sub-event type so fan violence, injuries, or off-pitch
+ * controversy stay in dedicated stories rather than collapsing into match recaps.
+ * @param {{ headline?: string, excerpt?: string }} article
+ * @param {string} [eventPhase="general"]
+ * @returns {"match_coverage"|"fan_violence_incident"|"injury_report"|"off_pitch_drama"|"transfer_contract"|"general_news"}
+ */
+export function detectSubEventType(article, eventPhase = "general") {
+  const headAndLead = `${article?.headline || ""} ${String(article?.excerpt || "").slice(0, 140)}`;
+
+  if (
+    /(?:אבנים|סלעים|אוטובוס|שמשות|רימון|אלימות|מהומה|עימותים בין|התנכלו|קטטה|נדחף על ידי אוהד|shoved by fan|clashes|riot|attacked)/i.test(
+      headAndLead
+    )
+  ) {
+    return "fan_violence_incident";
+  }
+  if (
+    /(?:חשש לקרע|קרע בשריר|נפצע|פציעה|ייעדר|יעדר|הפציעה של|muscle tear|hamstring|injury blow|ruled out)/i.test(
+      headAndLead
+    )
+  ) {
+    return "injury_report";
+  }
+  if (
+    /(?:הכפישו|ללכלך|שפל|הרגלי הבילוי|תתפטר|שריקות בוז|מתחת לחגורה|הקנטות|חקירה|משטרה|פלילי|accusation|brutal meeting)/i.test(
+      headAndLead
+    )
+  ) {
+    return "off_pitch_drama";
+  }
+  if (
+    /(?:בונוס|כספי|חוזה|שכר|גירעון|עסקת|למכירה|מועמד לחתום|חתם רשמית|transfer plans|contract|bonus|salary|signing)/i.test(
+      headAndLead
+    )
+  ) {
+    return "transfer_contract";
+  }
+
+  if (["pre_match", "live", "final_result", "aftermath"].includes(eventPhase)) {
+    return "match_coverage";
+  }
+  return "general_news";
+}
+
+/**
  * Pure structural deterministic event extractor (safe fallback when Gemini is unavailable
  * and baseline for offline tests). Contains ZERO hardcoded clubs or players.
  * @param {object} article
@@ -278,6 +395,8 @@ export function extractEventDeterministic(article) {
 
   const gender = /\b(women|wsl|nwsl)\b|נשים/i.test(headAndExcerpt) ? "women" : "men";
   const articleKind = detectArticleKind(article);
+  const eventPhase = detectEventPhase(article);
+  const subEventType = detectSubEventType(article, eventPhase);
 
   // Classify sport purely from explicit feed hints or generic sport/league keywords (never cities/people)
   let sport = "football";
@@ -378,6 +497,8 @@ export function extractEventDeterministic(article) {
 
   return {
     articleKind,
+    eventPhase,
+    subEventType,
     sport,
     gender,
     category,
@@ -428,6 +549,8 @@ export function mapExtractionBatchItems(items, batch) {
       extractedById.set(art.id, {
         isOffTopicOrBetting: Boolean(item.isOffTopicOrBetting),
         articleKind: item.articleKind,
+        eventPhase: VALID_EVENT_PHASES.has(item.eventPhase) ? item.eventPhase : undefined,
+        subEventType: VALID_SUB_EVENT_TYPES.has(item.subEventType) ? item.subEventType : undefined,
         sport: item.sport,
         gender: item.gender,
         category: CATEGORY_LABELS[item.category] ? item.category : undefined,
@@ -499,7 +622,9 @@ Return valid JSON: { "items": [ ... ] }
 For each item return:
 - "id": exact string id copied verbatim from input
 - "isOffTopicOrBetting": boolean (true ONLY for betting odds, Winner/Toto odds promos, quizzes, TV/culture/lifestyle fluff, or non-sports content)
-- "articleKind": "single_event" | "roundup_multi_event" (multi-game scores/nightly recap/talking points) | "feature_opinion"
+- "articleKind": "single_event" | "roundup_multi_event" (ONLY when covering 2+ DIFFERENT matches; a single-match recap noting a 3-match winless streak is STILL "single_event"!) | "feature_opinion"
+- "eventPhase": "pre_match" | "live" (in-progress ticker) | "final_result" | "aftermath" | "general"
+- "subEventType": "match_coverage" | "fan_violence_incident" | "injury_report" | "off_pitch_drama" | "transfer_contract" | "general_news"
 - "sport": "football" | "basketball" | "tennis" | "other"
 - "gender": "men" | "women"
 - "category": strictly one of ["tottenham","israeli-football","uefa-tournaments","israeli-basketball","euroleague","nba","global-stories"].

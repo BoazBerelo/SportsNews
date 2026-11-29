@@ -22,6 +22,23 @@ export type ArticleKind =
   | "roundup_multi_event"
   | "feature_opinion";
 
+/** Lifecycle stage of a match or news event so finished results always replace stale previews or live tickers. */
+export type EventPhase =
+  | "pre_match"
+  | "live"
+  | "final_result"
+  | "aftermath"
+  | "general";
+
+/** Fine-grained incident category preventing off-pitch violence/injuries from being swallowed into match recaps. */
+export type SubEventType =
+  | "match_coverage"
+  | "fan_violence_incident"
+  | "injury_report"
+  | "off_pitch_drama"
+  | "transfer_contract"
+  | "general_news";
+
 /** Individual source article attached to a unified clustered story card. */
 export interface SourceArticle {
   /** Deterministic hashed identifier derived from sourceId and canonical URL. */
@@ -66,6 +83,10 @@ export interface SourceArticle {
   contentParagraphs?: string[];
   /** Word count of extracted article body. */
   wordCount?: number;
+  /** Event lifecycle stage used to rank final results above stale previews/live tickers. */
+  eventPhase?: EventPhase;
+  /** Fine-grained sub-event classification separating incidents from match recaps. */
+  subEventType?: SubEventType;
 }
 
 /** Unified, deduplicated story cluster served to the SportPulse UI and CDN JSON feeds. */
@@ -90,6 +111,12 @@ export interface Story {
   storyType: StoryType;
   /** Structural kind used to keep roundups isolated from single-game clusters. */
   articleKind?: ArticleKind;
+  /** Canonical lifecycle phase of the story's primary article. */
+  eventPhase?: EventPhase;
+  /** Canonical sub-event classification of the story cluster. */
+  subEventType?: SubEventType;
+  /** ID of the primary article driving the cluster headline/status. */
+  primaryArticleId?: string;
   /** Composite normalized entity keys (e.g., football:men:maccabi_haifa). */
   entityKeys?: string[];
   /** Three grounded Hebrew TL;DR bullet points for Store-Safe synthesis. */

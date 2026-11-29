@@ -7,29 +7,124 @@
 
 import { SPORTS_GLOSSARY_HE } from "./sourcesRegistry.mjs";
 import { sanitizeHebrewText, validateHebrewText } from "./validators.mjs";
-import { callGeminiJson, DEFAULT_GEMINI_MODELS } from "./geminiClient.mjs";
+import { callGeminiJson, SYNTHESIS_GEMINI_MODELS } from "./geminiClient.mjs";
+import { isVagueHeadline } from "./clusterEngine.mjs";
+
+// WHY: Prevents fast LLM parametric memory from hallucinating former clubs (e.g. injecting
+// "טוטנהאם הוטספור" into a Man Utd vs Brentford recap because Pochettino used to coach Spurs).
+const VERIFIED_CLUB_HALLUCINATION_ALIASES = [
+  { label: "טוטנהאם", genRx: /טוטנהאם/, srcRx: /טוטנהאם|tottenham|spurs/i },
+  { label: "מנצ'סטר יונייטד", genRx: /מנצ['׳]?סטר יונייטד/, srcRx: /מנצ['׳]?סטר יונייטד|יונייטד|manchester united|man_?utd/i },
+  { label: "מנצ'סטר סיטי", genRx: /מנצ['׳]?סטר סיטי/, srcRx: /מנצ['׳]?סטר סיטי|manchester city|man_?city/i },
+  { label: "ברנטפורד", genRx: /ברנטפורד/, srcRx: /ברנטפורד|brentford/i },
+  { label: "ארסנל", genRx: /ארסנל/, srcRx: /ארסנל|arsenal/i },
+  { label: "ליברפול", genRx: /ליברפול/, srcRx: /ליברפול|liverpool/i },
+  { label: "צ'לסי", genRx: /צ['׳]?לסי/, srcRx: /צ['׳]?לסי|chelsea/i },
+  { label: "סנדרלנד", genRx: /סנדרלנד/, srcRx: /סנדרלנד|sunderland/i },
+  { label: "ברצלונה", genRx: /ברצלונה|בארסה/, srcRx: /ברצלונה|בארסה|barcelona|barca/i },
+  { label: "ריאל מדריד", genRx: /ריאל מדריד/, srcRx: /ריאל מדריד|real madrid|real_madrid/i },
+  { label: "לייקרס", genRx: /לייקרס/, srcRx: /לייקרס|lakers/i },
+  { label: "סן אנטוניו ספרס", genRx: /סן אנטוניו/, srcRx: /סן אנטוניו|san antonio|san_antonio_spurs/i },
+  { label: "בוסטון סלטיקס", genRx: /סלטיקס/, srcRx: /סלטיקס|celtics/i },
+  { label: "גולדן סטייט ווריירס", genRx: /גולדן סטייט|ווריירס/, srcRx: /גולדן סטייט|ווריירס|warriors|golden state/i },
+  { label: "פורטלנד טרייל בלייזרס", genRx: /פורטלנד|בלייזרס/, srcRx: /פורטלנד|בלייזרס|portland|blazers/i },
+  { label: "פילדלפיה סיקסרס", genRx: /פילדלפיה|סיקסרס/, srcRx: /פילדלפיה|סיקסרס|philadelphia|76ers|sixers/i },
+  { label: "אינטר מיאמי", genRx: /אינטר מיאמי/, srcRx: /אינטר מיאמי|מיאמי|inter miami|inter_miami/i },
+  { label: "מכבי חיפה", genRx: /מכבי חיפה/, srcRx: /מכבי חיפה|maccabi_haifa|maccabi haifa/i },
+  { label: "מכבי תל אביב", genRx: /מכבי תל אביב|מכבי ת["״]א/, srcRx: /מכבי תל אביב|מכבי ת["״]א|maccabi_tel_aviv|maccabi tel aviv/i },
+  { label: "בית\"ר ירושלים", genRx: /בית["״]ר ירושלים/, srcRx: /בית["״]ר|beitar/i },
+  { label: "הפועל באר שבע", genRx: /הפועל ב["״]?ש|הפועל באר שבע/, srcRx: /באר שבע|באר-שבע|ב["״]ש|beer_sheva|be'er sheva/i },
+  { label: "הפועל תל אביב", genRx: /הפועל ת["״]?א|הפועל תל אביב/, srcRx: /הפועל ת["״]?א|הפועל תל אביב|hapoel_tel_aviv|hapoel tel aviv/i },
+  { label: "מכבי פתח תקווה", genRx: /מכבי פ["״]?ת|מכבי פתח תקווה/, srcRx: /מכבי פ["״]?ת|מכבי פתח תקווה|maccabi_petah_tikva/i },
+  { label: "הפועל פתח תקווה", genRx: /הפועל פ["״]?ת|הפועל פתח תקווה/, srcRx: /הפועל פ["״]?ת|הפועל פתח תקווה|hapoel_petah_tikva/i },
+  { label: "בני סכנין", genRx: /בני סכנין/, srcRx: /סכנין|sakhnin/i },
+];
 
 /**
- * Synthesize Hebrew headlines, summaries, and grounded 3-bullet TL;DRs for curated clusters.
- * Processes 12-story paced batches with automatic backoff retries so English articles are
- * reliably translated and summarized without hitting timeouts or rate limits.
+ * Deterministically verify that synthesized Hebrew text contains zero invented scorelines
+ * and zero ghost-club references absent from the cluster's source articles or entityKeys.
+ * @param {string} text
+ * @param {object[]} sourceArticles
+ * @param {string[]} [entityKeys=[]]
+ * @returns {{ grounded: boolean, issues: string[], ungroundedClubs: string[] }}
+ */
+export function verifyGroundedHebrewOutput(text = "", sourceArticles = [], entityKeys = []) {
+  const generated = String(text || "");
+  if (!generated) return { grounded: true, issues: [], ungroundedClubs: [] };
+
+  const sourceParts = [];
+  for (const a of sourceArticles || []) {
+    if (!a) continue;
+    sourceParts.push(a.headline || "", a.excerpt || "");
+    if (Array.isArray(a.contentParagraphs)) sourceParts.push(...a.contentParagraphs);
+    if (Array.isArray(a.entityKeys)) sourceParts.push(...a.entityKeys);
+  }
+  if (Array.isArray(entityKeys)) sourceParts.push(...entityKeys);
+  const combinedSource = sourceParts.join(" ");
+
+  const issues = [];
+  const ungroundedClubs = [];
+
+  // 1. Scoreline grounding guard (skips kickoff clock times such as 20:30 or season ranges 2024-2025)
+  const scoreMatches = generated.matchAll(/\b(\d{1,3})[:\-](\d{1,3})\b/g);
+  for (const m of scoreMatches) {
+    const x = m[1];
+    const y = m[2];
+    const numX = Number(x);
+    const numY = Number(y);
+    if (numX >= 1900 || numY >= 1900) continue;
+    if (m[0].includes(":") && numX >= 12 && numX <= 23 && ["00", "15", "30", "45"].includes(y)) {
+      continue;
+    }
+    const candidates = [`${x}:${y}`, `${x}-${y}`, `${y}:${x}`, `${y}-${x}`];
+    if (!candidates.some((cand) => combinedSource.includes(cand))) {
+      issues.push(`ungrounded scoreline ${m[0]}`);
+    }
+  }
+
+  // 2. Ghost-club hallucination guard
+  for (const club of VERIFIED_CLUB_HALLUCINATION_ALIASES) {
+    if (club.genRx.test(generated) && !club.srcRx.test(combinedSource)) {
+      issues.push(`ungrounded club reference: ${club.label}`);
+      ungroundedClubs.push(club.label);
+    }
+  }
+
+  return { grounded: issues.length === 0, issues, ungroundedClubs };
+}
+
+function buildContextGlossaryForTargets(targets) {
+  const corpus = JSON.stringify(targets).toLowerCase();
+  const matched = {};
+  for (const [enKey, heVal] of Object.entries(SPORTS_GLOSSARY_HE)) {
+    if (corpus.includes(enKey.toLowerCase()) || corpus.includes(heVal)) {
+      matched[enKey] = heVal;
+    }
+  }
+  return matched;
+}
+
+/**
+ * Synthesize conservative, strictly grounded Hebrew headlines, summaries, and 3-bullet TL;DRs
+ * for curated clusters, verified post-generation by `verifyGroundedHebrewOutput` and `validateHebrewText`.
+ * Keyed by immutable story `id` in 6-story batches using higher-precision Flash synthesis models.
  * @param {object[]} stories
  * @param {string} apiKey
- * @param {string[]} [modelCascade=DEFAULT_GEMINI_MODELS]
+ * @param {string[]} [modelCascade=SYNTHESIS_GEMINI_MODELS]
  * @returns {Promise<{ stories: object[], repairedCount: number }>}
  */
 export async function synthesizeClustersWithGemini(
   stories,
   apiKey,
-  modelCascade = DEFAULT_GEMINI_MODELS
+  modelCascade = SYNTHESIS_GEMINI_MODELS
 ) {
   if (!apiKey || !Array.isArray(stories) || stories.length === 0) {
     return { stories, repairedCount: 0 };
   }
 
   let repairedCount = 0;
-  // WHY: 12-story batches stay well under output token & latency caps on fast flash-lite models.
-  const BATCH_SIZE = 12;
+  // WHY: 6-story batches paired with Flash synthesis + immutable IDs prevent hallucination & index drift.
+  const BATCH_SIZE = 6;
 
   for (let start = 0; start < stories.length; start += BATCH_SIZE) {
     if (start > 0) {
@@ -37,31 +132,45 @@ export async function synthesizeClustersWithGemini(
     }
 
     const batch = stories.slice(start, start + BATCH_SIZE);
-    const targets = batch.map((story, idx) => ({
-      idx,
-      needsHeadlineHe: !/[\u0590-\u05ff]/.test(story.headline),
-      headline: story.headline,
-      category: story.categoryLabel,
-      sources: (story.articles || []).slice(0, 4).map((a) => ({
-        sourceId: a.sourceId,
-        sourceName: a.sourceName,
-        headline: a.headline,
-        lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 180),
-      })),
-    }));
+    const batchById = new Map(batch.map((st) => [st.id, st]));
+
+    const targets = batch.map((story) => {
+      const hasHebrewHead = /[\u0590-\u05ff]/.test(story.headline || "");
+      const keepExistingHeadline = hasHebrewHead && !isVagueHeadline(story.headline);
+      return {
+        id: story.id,
+        keepExistingHeadline,
+        headline: story.headline,
+        category: story.categoryLabel,
+        sources: (story.articles || []).slice(0, 4).map((a) => ({
+          sourceId: a.sourceId,
+          sourceName: a.sourceName,
+          headline: a.headline,
+          lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 260),
+        })),
+      };
+    });
+
+    const contextGlossary = buildContextGlossaryForTargets(targets);
+    const glossaryClause =
+      Object.keys(contextGlossary).length > 0
+        ? `2. GLOSSARY (strictly for names appearing in these sources): ${JSON.stringify(contextGlossary)}.`
+        : "2. GLOSSARY: Transliterate player/club names accurately into clean Hebrew.";
 
     const prompt = `You are the Chief Hebrew Sports Editor of SportPulse.
-Generate crisp, grounded Hebrew editorial metadata for these ${targets.length} story clusters.
+Copy "id" VERBATIM from each input story (never invent or renumber IDs).
+Generate strictly grounded Hebrew editorial metadata for these ${targets.length} story clusters.
 
 RULES:
-1. GROUNDED-ONLY: Use ONLY facts explicitly written in the provided source headlines/leads. NEVER invent scores, club moves, or historical facts from memory.
-2. GLOSSARY: Use consistent Hebrew spelling for recurring names: ${JSON.stringify(SPORTS_GLOSSARY_HE)}.
-3. SCRIPT PURITY: Output clean Hebrew. Use standalone acronyms like NBA or Tier 1 separated cleanly by spaces/hyphens — NEVER attach English letters directly inside a Hebrew word (never write "אספיליקueta").
-4. Output JSON for each story:
-   - "idx": number
-   - "headlineHe": crisp Hebrew headline (REQUIRED if needsHeadlineHe=true or >1 sources; omit if existing single-source headline is already good Hebrew)
+1. GROUNDED-ONLY: Use ONLY facts, clubs, scores, and outcomes explicitly written in each story's own provided sources. NEVER infer or substitute a coach's/player's former club or invent a scoreline from memory.
+${glossaryClause}
+3. CONSERVATIVE HEADLINES: If keepExistingHeadline=true, copy "headline" as-is or omit headlineHe. Only write a new headlineHe if translating non-Hebrew sources or clarifying a vague quote clickbait headline.
+4. SCRIPT PURITY: Output clean Hebrew. Use standalone acronyms like NBA separated cleanly by spaces/hyphens — NEVER glue English letters inside a Hebrew word.
+5. Output JSON for each cluster:
+   - "id": exact string id copied verbatim from input
+   - "headlineHe": crisp Hebrew headline (required when keepExistingHeadline=false)
    - "summaryHe": concise 1-2 sentence Hebrew summary
-   - "tldrBullets": array of exactly 3 short factual Hebrew bullet points summarizing the verified facts.
+   - "tldrBullets": array of exactly 3 short factual Hebrew bullet points summarizing verified source facts.
 
 Return ONLY valid JSON: { "clusters": [ ... ] }
 Stories: ${JSON.stringify(targets)}`;
@@ -71,55 +180,86 @@ Stories: ${JSON.stringify(targets)}`;
       apiKey,
       modelCascade,
       timeoutMs: 25000,
-      temperature: 0.15,
+      temperature: 0.1,
       label: "Synthesize",
     });
 
-    if (!res.ok || !Array.isArray(res.data?.clusters)) continue;
+    const brokenScriptFields = [];
+    const ungroundedStoryIds = new Set();
 
-    const brokenFields = [];
+    if (res.ok && Array.isArray(res.data?.clusters)) {
+      for (const cl of res.data.clusters) {
+        const storyId = typeof cl?.id === "string" ? cl.id.trim() : "";
+        const story = storyId ? batchById.get(storyId) : undefined;
+        if (!story) continue;
 
-    for (const cl of res.data.clusters) {
-      const story = batch[cl.idx];
-      if (!story) continue;
+        const hasHebrewHead = /[\u0590-\u05ff]/.test(story.headline || "");
+        const keepExistingHeadline = hasHebrewHead && !isVagueHeadline(story.headline);
+        const cleanHeadline = sanitizeHebrewText(cl.headlineHe || "");
+        const cleanSummary = sanitizeHebrewText(cl.summaryHe || "");
+        const cleanBullets = Array.isArray(cl.tldrBullets)
+          ? cl.tldrBullets
+              .map((b) => sanitizeHebrewText(b))
+              .filter((b) => /[\u0590-\u05ff]/.test(b))
+              .slice(0, 3)
+          : [];
 
-      const cleanHeadline = sanitizeHebrewText(cl.headlineHe || "");
-      const cleanSummary = sanitizeHebrewText(cl.summaryHe || "");
-      const cleanBullets = Array.isArray(cl.tldrBullets)
-        ? cl.tldrBullets
-            .map((b) => sanitizeHebrewText(b))
-            .filter((b) => /[\u0590-\u05ff]/.test(b))
-            .slice(0, 3)
-        : [];
-
-      if (cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
-        const check = validateHebrewText(cleanHeadline);
-        if (check.valid) {
-          if (!/[\u0590-\u05ff]/.test(story.headline) || story.articles.length > 1) {
-            story.headline = cleanHeadline;
+        if (!keepExistingHeadline && cleanHeadline && /[\u0590-\u05ff]/.test(cleanHeadline)) {
+          const groundCheck = verifyGroundedHebrewOutput(
+            cleanHeadline,
+            story.articles,
+            story.entityKeys
+          );
+          if (!groundCheck.grounded) {
+            console.warn(
+              `  [Grounding Guard] Rejected headlineHe on ${story.id}: ${groundCheck.issues.join(", ")}`
+            );
+            ungroundedStoryIds.add(story.id);
+          } else {
+            const scriptCheck = validateHebrewText(cleanHeadline);
+            if (scriptCheck.valid) {
+              story.headline = cleanHeadline;
+            } else {
+              brokenScriptFields.push({ id: story.id, field: "headline", text: cleanHeadline });
+            }
           }
-        } else {
-          brokenFields.push({ idx: cl.idx, field: "headline", text: cleanHeadline });
         }
-      }
 
-      if (cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
-        const check = validateHebrewText(cleanSummary);
-        if (check.valid) {
-          story.summary = cleanSummary;
-        } else {
-          brokenFields.push({ idx: cl.idx, field: "summary", text: cleanSummary });
+        if (cleanSummary && /[\u0590-\u05ff]/.test(cleanSummary)) {
+          const groundCheck = verifyGroundedHebrewOutput(
+            cleanSummary,
+            story.articles,
+            story.entityKeys
+          );
+          if (!groundCheck.grounded) {
+            console.warn(
+              `  [Grounding Guard] Rejected summaryHe on ${story.id}: ${groundCheck.issues.join(", ")}`
+            );
+            ungroundedStoryIds.add(story.id);
+          } else {
+            const scriptCheck = validateHebrewText(cleanSummary);
+            if (scriptCheck.valid) {
+              story.summary = cleanSummary;
+            } else {
+              brokenScriptFields.push({ id: story.id, field: "summary", text: cleanSummary });
+            }
+          }
         }
-      }
 
-      if (cleanBullets.length > 0) {
-        story.tldrBullets = cleanBullets.filter((b) => validateHebrewText(b).valid);
+        if (cleanBullets.length > 0) {
+          const safeBullets = cleanBullets.filter(
+            (b) =>
+              validateHebrewText(b).valid &&
+              verifyGroundedHebrewOutput(b, story.articles, story.entityKeys).grounded
+          );
+          if (safeBullets.length > 0) story.tldrBullets = safeBullets;
+        }
       }
     }
 
-    if (brokenFields.length > 0) {
+    if (brokenScriptFields.length > 0) {
       const repairRes = await callGeminiJson({
-        prompt: `Fix any non-Hebrew characters glued inside Hebrew words in these items (transliterate names cleanly into pure Hebrew). Return JSON: { "fixes": [ { "idx": 0, "field": "headline", "fixed": "..." } ] }\nItems: ${JSON.stringify(brokenFields)}`,
+        prompt: `Fix any non-Hebrew characters glued inside Hebrew words in these items. Copy "id" verbatim. Return JSON: { "fixes": [ { "id": "<id>", "field": "headline", "fixed": "..." } ] }\nItems: ${JSON.stringify(brokenScriptFields)}`,
         apiKey,
         modelCascade: [res.model || modelCascade[0]],
         timeoutMs: 12000,
@@ -128,11 +268,76 @@ Stories: ${JSON.stringify(targets)}`;
       });
       const fixes = Array.isArray(repairRes.data?.fixes) ? repairRes.data.fixes : [];
       for (const fix of fixes) {
-        const st = batch[fix.idx];
+        const st = fix?.id ? batchById.get(String(fix.id).trim()) : undefined;
         if (!st || !validateHebrewText(fix.fixed).valid) continue;
+        if (!verifyGroundedHebrewOutput(fix.fixed, st.articles, st.entityKeys).grounded) continue;
         if (fix.field === "headline") st.headline = fix.fixed;
         if (fix.field === "summary") st.summary = fix.fixed;
         repairedCount++;
+      }
+    }
+
+    // Targeted grounded retry for any rejected hallucination or remaining English-only summary
+    for (const story of batch) {
+      const needsRetry =
+        ungroundedStoryIds.has(story.id) ||
+        !/[\u0590-\u05ff]/.test(story.headline || "") ||
+        !/[\u0590-\u05ff]/.test(story.summary || "");
+      if (!needsRetry) continue;
+
+      const retryRes = await callGeminiJson({
+        prompt: `Write strictly factual Hebrew headlineHe, summaryHe (1-2 sentences), and 3 tldrBullets using ONLY clubs, opponents, and numbers explicitly present in these sources. NEVER guess or insert any unmentioned club name or score. Return ONLY JSON: { "headlineHe": "...", "summaryHe": "...", "tldrBullets": ["..."] }\nSources: ${JSON.stringify(
+          (story.articles || []).slice(0, 4).map((a) => ({
+            head: a.headline,
+            lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 240),
+          }))
+        )}`,
+        apiKey,
+        modelCascade,
+        timeoutMs: 15000,
+        temperature: 0.05,
+        label: "GroundedRetry",
+      });
+
+      if (retryRes.ok && retryRes.data) {
+        const rh = sanitizeHebrewText(retryRes.data.headlineHe || "");
+        const rs = sanitizeHebrewText(retryRes.data.summaryHe || "");
+        if (
+          rh &&
+          /[\u0590-\u05ff]/.test(rh) &&
+          !/[\u0590-\u05ff]/.test(story.headline || "") &&
+          validateHebrewText(rh).valid &&
+          verifyGroundedHebrewOutput(rh, story.articles, story.entityKeys).grounded
+        ) {
+          story.headline = rh;
+        }
+        if (
+          rs &&
+          /[\u0590-\u05ff]/.test(rs) &&
+          validateHebrewText(rs).valid &&
+          verifyGroundedHebrewOutput(rs, story.articles, story.entityKeys).grounded
+        ) {
+          story.summary = rs;
+          repairedCount++;
+        }
+        if (Array.isArray(retryRes.data.tldrBullets)) {
+          const rBullets = retryRes.data.tldrBullets
+            .map((b) => sanitizeHebrewText(b))
+            .filter(
+              (b) =>
+                /[\u0590-\u05ff]/.test(b) &&
+                validateHebrewText(b).valid &&
+                verifyGroundedHebrewOutput(b, story.articles, story.entityKeys).grounded
+            )
+            .slice(0, 3);
+          if (rBullets.length > 0) story.tldrBullets = rBullets;
+        }
+      }
+
+      // Deterministic no-English-summary-leak safety net
+      if (!/[\u0590-\u05ff]/.test(story.summary || "")) {
+        const heBullet = (story.tldrBullets || []).find((b) => /[\u0590-\u05ff]/.test(b));
+        story.summary = heBullet || (/[\u0590-\u05ff]/.test(story.headline) ? story.headline : "דיווח ספורט עדכני.");
       }
     }
   }

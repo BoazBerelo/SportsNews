@@ -225,17 +225,19 @@ describe("Story Schema Contract & buildStoryObject", () => {
         publishedAt: "11:30",
         pubDateTimestamp: now - 30 * 60 * 1000,
         originalUrl: "https://one.co.il/article/haifa-prep",
-        contentParagraphs: new Array(6).fill("פסקה מלאה מתוך הכתבה על ההכנות של הקבוצה למחזור הקרוב."),
-        wordCount: 560,
+        contentParagraphs: new Array(7).fill("פסקה מלאה מתוך הכתבה על ההכנות של הקבוצה למחזור הקרוב."),
+        wordCount: 850,
         category: "israeli-football",
         competitionBadge: "ליגת העל",
         articleKind: "single_event",
+        eventPhase: "general",
         entityKeys: ["football:men:maccabi_haifa"],
         storyType: determineStoryType(
           "מכבי חיפה נערכת למחזור הליגה הקרוב",
-          new Array(6).fill("פסקה מלאה מתוך הכתבה על ההכנות של הקבוצה למחזור הקרוב."),
-          560,
-          "he"
+          new Array(7).fill("פסקה מלאה מתוך הכתבה על ההכנות של הקבוצה למחזור הקרוב."),
+          850,
+          "he",
+          "general"
         ),
       },
     ];
@@ -243,6 +245,27 @@ describe("Story Schema Contract & buildStoryObject", () => {
     const story = buildStoryObject(rawGroup);
     assert.equal(story.storyType, "story");
     assert.equal(validateStoryContract(story).valid, true);
+
+    // A4 raised Depth Bar checks: routine 600-733w match recaps/previews stay "breaking";
+    // true >=800w features or >=650w explicit editorials earn "story".
+    const sixParagraphs = new Array(6).fill("פסקה מלאה.");
+    const sevenParagraphs = new Array(7).fill("פסקה מלאה.");
+    assert.equal(
+      determineStoryType("מכבי חיפה ניצחה 1:3 את בני סכנין", sevenParagraphs, 720, "he", "final_result"),
+      "breaking"
+    );
+    assert.equal(
+      determineStoryType("לקראת הדרבי הירושלמי: בית\"ר מוכנה", sevenParagraphs, 733, "he", "pre_match"),
+      "breaking"
+    );
+    assert.equal(
+      determineStoryType("ראיון עומק עם הכוכב הישראלי באירופה", sixParagraphs, 680, "he", "general"),
+      "story"
+    );
+    assert.equal(
+      determineStoryType("מסע הקאמבק של המועדון הגדול באירופה", sevenParagraphs, 860, "en", "general"),
+      "story"
+    );
 
     const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
     const missingCheck = validateStoryContract(missingFields);
