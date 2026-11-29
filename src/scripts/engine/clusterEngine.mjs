@@ -92,11 +92,50 @@ export async function computeEmbeddingsWithGemini(texts, apiKey) {
 const FINANCIAL_OFFPITCH_RX =
   /(?:בונוס|כספי|חוזה|שכר|גירעון|מיליון|דולר|\bbonus\b|\bsalary\b|\bcontract\b|\bdeficit\b)/i;
 
+/** Lifecycle ranking so finished match recaps always supersede live tickers and pre-match previews. */
+export const EVENT_PHASE_RANK = {
+  final_result: 4,
+  aftermath: 3,
+  general: 2,
+  live: 1,
+  pre_match: 0,
+};
+
+const INCIDENT_SUB_EVENTS = new Set([
+  "fan_violence_incident",
+  "injury_report",
+  "off_pitch_drama",
+  "transfer_contract",
+]);
+
+/**
+ * Detect ambiguous or quote-only clickbait headlines lacking clear team/player context
+ * (e.g., `"הכפישו אותי. להרים טלפון וללכלך זה שפל"`), so clear informative headlines
+ * win cluster selection cleanly.
+ * @param {string} [headline=""]
+ * @returns {boolean}
+ */
+export function isVagueHeadline(headline = "") {
+  const h = String(headline || "").trim();
+  if (!h) return true;
+  if (h.length < 28 && !/\d/.test(h)) return true;
+
+  // Starts with an opening quote and has no clear colon + explanatory subject outside quotes
+  if (/^["'״׳]/.test(h)) {
+    const lastQuote = Math.max(h.lastIndexOf('"'), h.lastIndexOf("״"), h.lastIndexOf("'"));
+    const trailing = lastQuote >= 0 ? h.slice(lastQuote + 1).replace(/^[\s:|—-]+/, "").trim() : "";
+    if (trailing.length < 12) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Hard structural gate enforced before any vector comparison or AI judging.
  * WHY: Guarantees that nightly roundups, cross-sport collisions, Men vs Women teams,
- * off-pitch bonus/contract stories vs game recaps, disjoint extracted clubs/players,
- * or articles > 36h apart can NEVER be merged regardless of headline wording.
+ * separate off-pitch incidents (violence/injury/drama/contract) vs match coverage,
+ * disjoint extracted clubs/players, or articles > 36h apart can NEVER merge.
  * @param {object} a
  * @param {object} b
  * @returns {boolean}
@@ -108,6 +147,14 @@ export function canArticlesPotentiallyMerge(a, b) {
   }
   if ((a.sport || "football") !== (b.sport || "football")) return false;
   if ((a.gender || "men") !== (b.gender || "men")) return false;
+
+  // WHY: Isolate off-pitch violence, player injuries, personal controversies, and contract/transfer
+  // negotiations into dedicated stories instead of burying them inside match scoreline recaps.
+  const subA = a.subEventType || "general_news";
+  const subB = b.subEventType || "general_news";
+  if ((INCIDENT_SUB_EVENTS.has(subA) || INCIDENT_SUB_EVENTS.has(subB)) && subA !== subB) {
+    return false;
+  }
 
   // WHY: Prevent off-pitch financial/bonus/contract articles from merging into
   // on-pitch game recaps even when both reference the same club/player/competition.
@@ -344,6 +391,8 @@ export async function judgeCandidatePairsWithGemini(
       a: {
         cat: articles[p.i].category,
         kind: articles[p.i].articleKind,
+        phase: articles[p.i].eventPhase,
+        sub: articles[p.i].subEventType,
         ent: articles[p.i].entityKeys || [],
         people: getPersonIds(articles[p.i]),
         head: articles[p.i].headline,
@@ -352,6 +401,8 @@ export async function judgeCandidatePairsWithGemini(
       b: {
         cat: articles[p.j].category,
         kind: articles[p.j].articleKind,
+        phase: articles[p.j].eventPhase,
+        sub: articles[p.j].subEventType,
         ent: articles[p.j].entityKeys || [],
         people: getPersonIds(articles[p.j]),
         head: articles[p.j].headline,
@@ -362,14 +413,15 @@ export async function judgeCandidatePairsWithGemini(
     const prompt = `Strict Same-Event Judge for a sports aggregator.
 Copy "pairKey" VERBATIM from each input pair (never renumber, truncate, or invent keys).
 For each candidate pair decide "sameEvent": true when both articles cover the EXACT SAME real-world event or direct reactions/angles of that same event:
-- Same single match (including different recaps or match-specific controversy)
-- Same off-pitch fan clash or travel incident (e.g. airport clashes around the same tie)
-- Same player bonus/contract milestone or post-game viral interview
-- Multiple previews of the same coach's debut at the same club.
+- Same single match (including different recaps or match-specific tactical analysis)
+- Same off-pitch fan clash or travel incident (e.g. airport clashes around the same tie, or bus rock-throwing incident across outlets)
+- Same player bonus/contract milestone or same personal/coach controversy
+- Multiple previews of the same coach's debut at the same club (ONLY if the match has not finished yet).
 
 Answer false when:
 - They cover two different matches on the same night (e.g., Avdija's Blazers vs Wembanyama's Spurs, or Deni Wolf's Nets vs Avdija's Blazers)
 - A player's game performance recap vs a separate financial bonus announcement story (unless both are primarily about the bonus)
+- One article is match coverage/scoreline and the other is a separate fan violence incident, injury report, or personal/coach off-pitch controversy
 - One covers a coach's NEW club (e.g., Maccabi Haifa) and the other covers a national team (Israel NT)
 - A match result/post-match coach reaction vs a separate player transfer/sale negotiation between the same two clubs, or a player injury news item vs a coach's pre-match debut preview
 - They cover two distinct unrelated stories about the same club (e.g., player injury vs youth debut).
@@ -399,8 +451,9 @@ Pairs: ${JSON.stringify(promptPairs)}`;
 }
 
 /**
- * Cap cluster size cleanly (max 8 sources, max 2 per publisher) and record
- * the earliest independent source (`originSourceName`) to guard against echo amplification.
+ * Cap cluster size cleanly (max 8 sources, max 2 per publisher), prune obsolete live/pre-match
+ * articles once a final result exists (A1), prioritize clear final-result Hebrew headlines over
+ * vague clickbait or stale previews, and record the earliest independent source (`originSourceName`).
  * @param {object[]} clusterArticles
  * @param {{ maxTotal?: number, maxPerSource?: number }} [opts]
  * @returns {{ articles: object[], originSourceName: string, independentSourceCount: number }}
@@ -414,14 +467,37 @@ export function applyClusterCapsAndOrigin(
   );
   const originSourceName = byEarliest[0]?.sourceName || "Unknown";
 
-  const prioritized = [...clusterArticles].sort((a, b) => {
-    const metaA = getSourceMeta(a.sourceId);
-    const metaB = getSourceMeta(b.sourceId);
+  const hasFinal = clusterArticles.some((a) => a.eventPhase === "final_result");
+  const hasPostMatch = hasFinal || clusterArticles.some((a) => a.eventPhase === "aftermath");
+
+  // WHY: Once post-match/final coverage arrives, mid-game live tickers and pre-match previews
+  // are strictly obsolete noise and must never resurface under or above the result card.
+  const activeArticles = clusterArticles.filter((a) => {
+    const phase = a.eventPhase || "general";
+    if (hasPostMatch && phase === "live") return false;
+    if (hasFinal && phase === "pre_match") return false;
+    return true;
+  });
+  const pool = activeArticles.length > 0 ? activeArticles : clusterArticles;
+
+  const prioritized = [...pool].sort((a, b) => {
+    const rankA = EVENT_PHASE_RANK[a.eventPhase || "general"] ?? EVENT_PHASE_RANK.general;
+    const rankB = EVENT_PHASE_RANK[b.eventPhase || "general"] ?? EVENT_PHASE_RANK.general;
+    if (rankB !== rankA) return rankB - rankA;
+
+    const vagueA = isVagueHeadline(a.headline);
+    const vagueB = isVagueHeadline(b.headline);
+    if (vagueA !== vagueB) return vagueA ? 1 : -1;
+
     if (a.sourceLang === "he" && b.sourceLang !== "he") return -1;
     if (b.sourceLang === "he" && a.sourceLang !== "he") return 1;
+
+    const metaA = getSourceMeta(a.sourceId);
+    const metaB = getSourceMeta(b.sourceId);
     if (metaA.tier === "tier1" && metaB.tier !== "tier1") return -1;
     if (metaB.tier === "tier1" && metaA.tier !== "tier1") return 1;
-    return (b.wordCount || 0) - (a.wordCount || 0);
+
+    return (b.pubDateTimestamp || 0) - (a.pubDateTimestamp || 0);
   });
 
   const seenUrls = new Set();
@@ -438,6 +514,47 @@ export function applyClusterCapsAndOrigin(
 
   const independentSourceCount = new Set(out.map((a) => a.sourceId)).size;
   return { articles: out, originSourceName, independentSourceCount };
+}
+
+/**
+ * Remove standalone obsolete live tickers (>3h old) and standalone pre-match/live clusters
+ * whose teams already have a newer `final_result` cluster in the curated feed.
+ * @param {object[]} stories
+ * @param {number} [now=Date.now()]
+ * @returns {object[]}
+ */
+export function suppressSupersededPreMatchClusters(stories, now = Date.now()) {
+  if (!Array.isArray(stories) || stories.length === 0) return [];
+  const THREE_HOURS_MS = 3 * 3600 * 1000;
+
+  const finalClusters = stories.filter(
+    (s) => s.eventPhase === "final_result" && Array.isArray(s.entityKeys) && s.entityKeys.length >= 2
+  );
+
+  return stories.filter((st) => {
+    const phase = st.eventPhase || "general";
+    if (phase === "live" && now - (st.pubDateTimestamp || 0) > THREE_HOURS_MS) {
+      return false;
+    }
+
+    if ((phase === "pre_match" || phase === "live") && Array.isArray(st.entityKeys) && st.entityKeys.length >= 2) {
+      const stEnts = new Set(st.entityKeys);
+      const superseded = finalClusters.some((fin) => {
+        if (fin.id === st.id) return false;
+        let overlap = 0;
+        for (const k of fin.entityKeys) {
+          if (stEnts.has(k)) overlap++;
+        }
+        return (
+          overlap >= 2 &&
+          (fin.pubDateTimestamp || 0) >= (st.pubDateTimestamp || 0) - 2 * 3600 * 1000
+        );
+      });
+      if (superseded) return false;
+    }
+
+    return true;
+  });
 }
 
 /**

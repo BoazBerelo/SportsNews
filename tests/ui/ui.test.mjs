@@ -114,7 +114,7 @@ describe("Client Story Freshness & View Filters (storyFilters.ts)", () => {
     assert.equal(isFreshRealStory(freshMinimalStory, NOW), true);
   });
 
-  it("filters accurately across feed, breaking, stories, saved tabs and category chips", () => {
+  it("filters accurately across breaking, stories, saved tabs and category chips", () => {
     const stories = [
       {
         id: "cluster-1",
@@ -154,7 +154,6 @@ describe("Client Story Freshness & View Filters (storyFilters.ts)", () => {
       },
     ];
 
-    assert.equal(filterStoriesForView(stories, "feed", "all", []).length, 3);
     assert.deepEqual(
       filterStoriesForView(stories, "breaking", "all", []).map((s) => s.id),
       ["cluster-1", "cluster-3"]
@@ -168,7 +167,7 @@ describe("Client Story Freshness & View Filters (storyFilters.ts)", () => {
       ["cluster-2", "cluster-3"]
     );
     assert.deepEqual(
-      filterStoriesForView(stories, "feed", "tottenham", []).map((s) => s.id),
+      filterStoriesForView(stories, "breaking", "tottenham", []).map((s) => s.id),
       ["cluster-1"]
     );
     assert.deepEqual(
@@ -199,7 +198,9 @@ describe("Static Build RTL & Root DOM Verification (out/index.html)", () => {
 
     const navEl = document.querySelector("nav");
     assert.ok(navEl, "Expected bottom navigation <nav> element");
-    assert.ok(navEl.textContent?.includes("כל הפיד"));
+    assert.equal(navEl.textContent?.includes("כל הפיד"), false);
+    assert.ok(navEl.textContent?.includes("מבזקים"));
+    assert.ok(navEl.textContent?.includes("כתבות עומק"));
     assert.ok(navEl.textContent?.includes("שמורים"));
   });
 });
@@ -228,7 +229,7 @@ describe("Hero Image Top-Bias Framing (No Head Cropping)", () => {
 });
 
 describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
-  it("hydrates from /feeds/all.json CDN with v9 cache and timeout/error loading guards", () => {
+  it("hydrates from /feeds/all.json CDN with v11 cache, breaking default view, and error guards", () => {
     const pageSource = fs.readFileSync(path.join(ROOT_DIR, "src/app/page.tsx"), "utf8");
     const serviceSource = fs.readFileSync(
       path.join(ROOT_DIR, "src/lib/firestoreService.ts"),
@@ -236,7 +237,9 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
     );
 
     assert.ok(pageSource.includes("getStoriesFromCdnFeed"));
-    assert.ok(pageSource.includes("sportpulse_cached_stories_v10"));
+    assert.ok(pageSource.includes("sportpulse_cached_stories_v11"));
+    assert.ok(pageSource.includes('useState<FeedTab>("breaking")'));
+    assert.equal(pageSource.includes("הכל כולל מבזקים"), false);
     assert.ok(pageSource.includes("INITIAL_LOAD_TIMEOUT_MS"));
     assert.ok(serviceSource.includes("export async function getStoriesFromCdnFeed"));
     assert.ok(serviceSource.includes("onError?.(error)"));

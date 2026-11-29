@@ -2,6 +2,18 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.0] - 2026-11-29 (`feat/engine-v2-lifecycle-and-grounding`)
+
+### Engine V2 Overhaul (Event Lifecycle, Sub-Event Split, Grounding Guard & Depth Bar)
+- **Event Lifecycle State Machine (`pre_match -> live -> final_result -> aftermath`)**: Added `detectEventPhase()` in `src/scripts/engine/extractEvent.mjs` and lifecycle ordering + stale pruning in `applyClusterCapsAndOrigin()` and `suppressSupersededPreMatchClusters()` (`src/scripts/engine/clusterEngine.mjs`). Final scoreline articles now prune obsolete `"חי"` / `"מחצית"` tickers and `"באה לטיול"` pre-match previews and win the cluster headline over vague clickbait quotes (`isVagueHeadline`).
+- **Incident & Sub-Event Separation (`fan_violence_incident`, `injury_report`, `off_pitch_drama`, `transfer_contract`)**: Added `detectSubEventType()` and structural separation in `canArticlesPotentiallyMerge()` so bus rock-throwing, player injuries, or off-pitch coach disputes form dedicated stories rather than collapsing into match recaps.
+- **Grounded Entity & Scoreline Verifier (`src/scripts/engine/synthesizeHebrew.mjs`, `src/scripts/engine/geminiClient.mjs`)**:
+  - Upgraded synthesis cascade to `SYNTHESIS_GEMINI_MODELS` (`gemini-3.5-flash-lite` -> `gemini-flash-lite-latest` -> `gemini-flash-latest`), switched synthesis batches to immutable story `id`s (`BATCH_SIZE = 6`), filtered `SPORTS_GLOSSARY_HE` dynamically per batch context, and preserved clear existing Hebrew headlines conservatively.
+  - Added deterministic `verifyGroundedHebrewOutput()` checking every synthesized scoreline and blocking ghost-club hallucinations (e.g. injecting Tottenham into Man Utd vs Brentford), with targeted retry and Hebrew-only summary fallback.
+- **Raised Depth Bar & `"מבזקים"` Default UI (`src/scripts/fetchAndCluster.mjs`, `src/app/page.tsx`, `src/components/BottomNav.tsx`, `src/lib/storyFilters.ts`)**:
+  - Raised `determineStoryType()` threshold to `>= 800` words / `7+` paragraphs (or explicit editorials `>= 650` words / `6+` paragraphs), keeping live tickers, previews, and routine match reports in `"breaking"`, and bumped `SCHEMA_VERSION = 11`, `EXTRACTION_VERSION = 7`, and `STORIES_CACHE_KEY = "sportpulse_cached_stories_v11"`.
+  - Removed `"כל הפיד"` / `"הכל כולל מבזקים"`, defaulting `FeedTab` to `"breaking"` (`מבזקים`) alongside `"כתבות עומק"` and `"שמורים"`.
+
 ## [0.4.1] - 2026-11-28 (`fix/ios-onboarding-and-clustering`)
 
 ### Fixed

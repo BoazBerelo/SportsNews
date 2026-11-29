@@ -12,6 +12,13 @@ export const DEFAULT_GEMINI_MODELS = [
   "gemini-flash-latest",
 ];
 
+/** Verified Flash synthesis cascade with deterministic grounding guard eliminating 404/503 stalls. */
+export const SYNTHESIS_GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-flash-latest",
+];
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

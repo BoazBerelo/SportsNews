@@ -16,6 +16,8 @@ import {
   detectExplicitCompetitionBadge,
   canonicalizeEntityKeys,
   mapExtractionBatchItems,
+  detectEventPhase,
+  detectSubEventType,
 } from "../../src/scripts/engine/extractEvent.mjs";
 import {
   canArticlesPotentiallyMerge,
@@ -23,7 +25,10 @@ import {
   judgePairDeterministic,
   clusterExtractedArticles,
   mapJudgeVerdicts,
+  applyClusterCapsAndOrigin,
+  suppressSupersededPreMatchClusters,
 } from "../../src/scripts/engine/clusterEngine.mjs";
+import { verifyGroundedHebrewOutput } from "../../src/scripts/engine/synthesizeHebrew.mjs";
 import { isOffTopicOrPromo } from "../../src/scripts/engine/validators.mjs";
 
 const NOW = Date.UTC(2026, 10, 26, 10, 0, 0);
@@ -1010,5 +1015,227 @@ describe("Golden Test Suite — MUST NOT MERGE & Off-Topic Guardrails", () => {
     const accepted = mapJudgeVerdicts(verdicts, slice, articles);
     assert.equal(accepted.length, 1);
     assert.deepEqual({ i: accepted[0].i, j: accepted[0].j }, { i: 0, j: 1 });
+  });
+});
+
+describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
+  it("handles Beitar Derby lifecycle and splits bus rock-throwing & injury into separate stories", () => {
+    const articles = [
+      prepareArticle({
+        id: "beitar-preview",
+        sourceId: "ynet",
+        sourceName: "Ynet ספורט",
+        sourceLang: "he",
+        pubDateTimestamp: NOW - 8 * 3600 * 1000,
+        wordCount: 733,
+        headline: '"אם בית"ר חושבת שהיא באה לטיול, היא תופתע": הדרבי הירושלמי חוזר',
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:beitar_jerusalem", "football:men:hapoel_jerusalem"],
+          eventFingerprintEn: "Beitar Jerusalem visits Hapoel Jerusalem in Jerusalem Derby preview",
+        },
+      }),
+      prepareArticle({
+        id: "beitar-final",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        pubDateTimestamp: NOW - 2 * 3600 * 1000,
+        wordCount: 250,
+        headline: "העיר שלה: בית\"ר ירושלים גברה 1:3 על הפועל ירושלים בדרבי",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:beitar_jerusalem", "football:men:hapoel_jerusalem"],
+          eventFingerprintEn: "Beitar Jerusalem beats Hapoel Jerusalem 3-1 in Jerusalem Derby",
+        },
+      }),
+      prepareArticle({
+        id: "beitar-bus-walla",
+        sourceId: "walla",
+        sourceName: "וואלה! ספורט",
+        sourceLang: "he",
+        pubDateTimestamp: NOW - 90 * 60 * 1000,
+        headline: "צפו: אוהדים של בית\"ר השליכו סלעים על אוטובוס הפועל ירושלים, שמשות נופצו",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:beitar_jerusalem", "football:men:hapoel_jerusalem"],
+          eventFingerprintEn: "Beitar fans throw rocks shattering Hapoel Jerusalem bus windows",
+        },
+      }),
+      prepareArticle({
+        id: "beitar-bus-one",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        pubDateTimestamp: NOW - 80 * 60 * 1000,
+        headline: "אבנים הושלכו לעבר אוטובוס אוהדי הפועל ירושלים בדרבי",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:beitar_jerusalem", "football:men:hapoel_jerusalem"],
+          eventFingerprintEn: "Rocks thrown at Hapoel Jerusalem fan bus after derby",
+        },
+      }),
+      prepareArticle({
+        id: "beitar-injury-shua",
+        sourceId: "sport5",
+        sourceName: "ספורט 5",
+        sourceLang: "he",
+        pubDateTimestamp: NOW - 60 * 60 * 1000,
+        headline: "ההסבר של בית\"ר י-ם לפציעה של ירדן שועה",
+        extracted: {
+          sport: "football",
+          category: "israeli-football",
+          entityKeys: ["football:men:beitar_jerusalem"],
+          people: ["yarden_shua"],
+          eventFingerprintEn: "Beitar Jerusalem explains Yarden Shua injury",
+        },
+      }),
+    ];
+
+    assert.equal(detectEventPhase(articles[0]), "pre_match");
+    assert.equal(detectEventPhase(articles[1]), "final_result");
+    assert.equal(detectSubEventType(articles[2], "general"), "fan_violence_incident");
+    assert.equal(detectSubEventType(articles[4], "general"), "injury_report");
+
+    assert.equal(canArticlesPotentiallyMerge(articles[1], articles[2]), false);
+    assert.equal(canArticlesPotentiallyMerge(articles[1], articles[4]), false);
+    assert.equal(canArticlesPotentiallyMerge(articles[2], articles[3]), true);
+
+    const matchGroup = applyClusterCapsAndOrigin([articles[0], articles[1]]);
+    assert.equal(matchGroup.articles[0].id, "beitar-final");
+    assert.equal(
+      matchGroup.articles.some((a) => a.id === "beitar-preview"),
+      false,
+      "Stale pre-match preview must be pruned once final result arrives"
+    );
+  });
+
+  it("prunes live tickers once final score arrives and isolates Omer Peretz off-pitch drama", () => {
+    const liveArt = prepareArticle({
+      id: "mta-live",
+      sourceId: "sport5",
+      sourceLang: "he",
+      pubDateTimestamp: NOW - 3 * 3600 * 1000,
+      headline: "חי בספורט4: מכבי ת\"א - הפועל פ\"ת 0:2 (מחצית 2)",
+      extracted: {
+        sport: "football",
+        category: "israeli-football",
+        entityKeys: ["football:men:maccabi_tel_aviv", "football:men:hapoel_petah_tikva"],
+      },
+    });
+    const finalArt = prepareArticle({
+      id: "mta-final",
+      sourceId: "walla",
+      sourceLang: "he",
+      pubDateTimestamp: NOW - 30 * 60 * 1000,
+      headline: "מצאה את הפתח: מכבי ת\"א חזרה לפסגה עם 1:3 על הפועל פ\"ת",
+      extracted: {
+        sport: "football",
+        category: "israeli-football",
+        entityKeys: ["football:men:maccabi_tel_aviv", "football:men:hapoel_petah_tikva"],
+      },
+    });
+    const peretzDrama1 = prepareArticle({
+      id: "peretz-sport5",
+      sourceId: "sport5",
+      sourceLang: "he",
+      headline: "\"הכפישו אותי. להרים טלפון וללכלך זה שפל\"",
+      extracted: {
+        sport: "football",
+        category: "israeli-football",
+        entityKeys: ["football:men:hapoel_petah_tikva"],
+        people: ["omer_peretz"],
+      },
+    });
+    const peretzDrama2 = prepareArticle({
+      id: "peretz-walla",
+      sourceId: "walla",
+      sourceLang: "he",
+      headline: "עומר פרץ על הדיווחים עליו: \"מתחת לחגורה, רמה נמוכה\" | צפו",
+      extracted: {
+        sport: "football",
+        category: "israeli-football",
+        entityKeys: ["football:men:hapoel_petah_tikva"],
+        people: ["omer_peretz"],
+      },
+    });
+
+    assert.equal(detectEventPhase(liveArt), "live");
+    assert.equal(detectEventPhase(finalArt), "final_result");
+    assert.equal(canArticlesPotentiallyMerge(finalArt, peretzDrama1), false);
+    assert.equal(canArticlesPotentiallyMerge(peretzDrama1, peretzDrama2), true);
+
+    const prunedMatch = applyClusterCapsAndOrigin([liveArt, finalArt]);
+    assert.equal(prunedMatch.articles.length, 1);
+    assert.equal(prunedMatch.articles[0].id, "mta-final");
+
+    // In off-pitch drama cluster, clear named headline beats vague quote-only headline
+    const dramaGroup = applyClusterCapsAndOrigin([peretzDrama1, peretzDrama2]);
+    assert.equal(dramaGroup.articles[0].id, "peretz-walla");
+  });
+
+  it("blocks Tottenham/score hallucinations in Man Utd vs Brentford synthesis via verifyGroundedHebrewOutput", () => {
+    const sources = [
+      {
+        headline: "Poch suffers nightmare Old Trafford debut as brilliant Brentford pile on misery",
+        excerpt: "Manchester United lost 4-0 to Brentford at Old Trafford under Mauricio Pochettino.",
+        entityKeys: ["football:men:man_utd", "football:men:brentford"],
+      },
+      {
+        headline: "Brentford aim for 'special things' after ending 89-year Old Trafford wait",
+        excerpt: "Brentford thrashed Man Utd at Old Trafford.",
+        entityKeys: ["football:men:man_utd", "football:men:brentford"],
+      },
+    ];
+
+    const ghostClubCheck = verifyGroundedHebrewOutput(
+      "מנצ'סטר יונייטד הובסה 4:0 לטוטנהאם הוטספור בבכורה של פוצ'טינו",
+      sources,
+      ["football:men:man_utd", "football:men:brentford"]
+    );
+    assert.equal(ghostClubCheck.grounded, false);
+    assert.ok(ghostClubCheck.ungroundedClubs.includes("טוטנהאם"));
+
+    const ghostScoreCheck = verifyGroundedHebrewOutput(
+      "מנצ'סטר יונייטד הפסידה 5:0 לברנטפורד",
+      sources
+    );
+    assert.equal(ghostScoreCheck.grounded, false);
+
+    const validCheck = verifyGroundedHebrewOutput(
+      "מנצ'סטר יונייטד הובסה 4:0 לברנטפורד בבכורה של פוצ'טינו באולד טראפורד",
+      sources
+    );
+    assert.equal(validCheck.grounded, true);
+  });
+
+  it("suppresses superseded standalone pre-match clusters and stale >3h standalone live tickers", () => {
+    const stories = [
+      {
+        id: "cluster-preview",
+        eventPhase: "pre_match",
+        pubDateTimestamp: NOW - 4 * 3600 * 1000,
+        entityKeys: ["football:men:beitar_jerusalem", "football:men:hapoel_jerusalem"],
+      },
+      {
+        id: "cluster-final",
+        eventPhase: "final_result",
+        pubDateTimestamp: NOW - 60 * 60 * 1000,
+        entityKeys: ["football:men:beitar_jerusalem", "football:men:hapoel_jerusalem"],
+      },
+      {
+        id: "cluster-stale-live",
+        eventPhase: "live",
+        pubDateTimestamp: NOW - 4 * 3600 * 1000,
+        entityKeys: ["football:men:maccabi_haifa"],
+      },
+    ];
+
+    const kept = suppressSupersededPreMatchClusters(stories, NOW);
+    assert.deepEqual(kept.map((s) => s.id), ["cluster-final"]);
   });
 });

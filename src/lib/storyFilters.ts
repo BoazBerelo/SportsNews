@@ -8,8 +8,8 @@ import type { SportCategory, Story } from "../types/story";
 /** Maximum permitted publication age in milliseconds (72 hours / 3 days). */
 export const MAX_STORY_AGE_MS = 72 * 3600 * 1000;
 
-/** Supported bottom-tab views in the SportPulse main feed. */
-export type FeedTab = "feed" | "breaking" | "stories" | "saved";
+/** Supported bottom-tab views in the SportPulse main feed (defaults to `breaking`). */
+export type FeedTab = "breaking" | "stories" | "saved";
 
 /**
  * Determine whether a story comes from live/real ingestion and is still within retention bounds.

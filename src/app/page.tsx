@@ -29,7 +29,7 @@ import {
 } from "@/lib/personalization";
 import { Filter, Bookmark, Sparkles } from "lucide-react";
 
-const STORIES_CACHE_KEY = "sportpulse_cached_stories_v10";
+const STORIES_CACHE_KEY = "sportpulse_cached_stories_v11";
 const USER_PREFS_KEY = "sportpulse_user_prefs_v1";
 const THEME_STORAGE_KEY = "sportpulse_theme";
 const INITIAL_LOAD_TIMEOUT_MS = 6000;
@@ -37,13 +37,13 @@ const INITIAL_LOAD_TIMEOUT_MS = 6000;
 /**
  * Main SportPulse 2.1 Liquid Glass Bento page: combines instant CDN-first hydration,
  * dual Dark/Light theme switching, 1-screen Onboarding (+ Skip), on-device implicit learning,
- * Smart Backfill, Noise Filter, Spoiler Shield, and Store-Safe TL;DR reader.
+ * Smart Backfill, verified-only toggle, Spoiler Shield, and Store-Safe TL;DR reader.
  */
 export default function Home() {
   const [stories, setStories] = useState<Story[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedCategory, setSelectedCategory] = useState<SportCategory>("all");
-  const [currentBottomTab, setCurrentBottomTab] = useState<FeedTab>("feed");
+  const [currentBottomTab, setCurrentBottomTab] = useState<FeedTab>("breaking");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdatedText, setLastUpdatedText] = useState("עודכן עכשיו");
   const [activeModalStory, setActiveModalStory] = useState<Story | null>(null);
@@ -67,7 +67,7 @@ export default function Home() {
     });
   }, []);
 
-  // Hydrate theme, local user preferences, saved bookmarks, and v9 cache cleanly on mount
+  // Hydrate theme, local user preferences, saved bookmarks, and v11 cache cleanly on mount
   useEffect(() => {
     try {
       const storedTheme = localStorage.getItem(THEME_STORAGE_KEY);
@@ -313,11 +313,20 @@ export default function Home() {
     if (currentBottomTab === "saved" || selectedCategory !== "all") {
       return applyPersonalizationAndBackfill(
         viewFiltered,
-        { ...prefs, followedIds: [], watchlistKeywords: [] },
+        {
+          ...prefs,
+          noiseFilter: currentBottomTab === "breaking" ? prefs.noiseFilter : "all",
+          followedIds: [],
+          watchlistKeywords: [],
+        },
         ENTITY_CATALOG
       );
     }
-    return applyPersonalizationAndBackfill(viewFiltered, prefs, ENTITY_CATALOG);
+    return applyPersonalizationAndBackfill(
+      viewFiltered,
+      currentBottomTab === "breaking" ? prefs : { ...prefs, noiseFilter: "all" },
+      ENTITY_CATALOG
+    );
   }, [viewFiltered, prefs, currentBottomTab, selectedCategory]);
 
   const implicitSuggestion = useMemo(() => getTopImplicitSuggestion(prefs), [prefs]);
@@ -353,40 +362,35 @@ export default function Home() {
         onSelectCategory={setSelectedCategory}
       />
 
-      {/* Noise Filter + Live Counter Strip */}
-      <div className="mx-4 my-2 p-2 rounded-2xl glass-card flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-1 bg-[var(--glass-subtle)] p-0.5 rounded-xl border border-[var(--glass-border)]">
-          <button
-            type="button"
-            onClick={() => handleSetNoiseFilter("all")}
-            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition ${
-              prefs.noiseFilter === "all"
-                ? "bg-[var(--accent)] text-slate-950 font-bold shadow-sm"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            הכל כולל מבזקים
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSetNoiseFilter("verified_or_deep")}
-            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition ${
-              prefs.noiseFilter === "verified_or_deep"
-                ? "bg-[var(--accent)] text-slate-950 font-bold shadow-sm"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            מאומתים ועומק בלבד
-          </button>
-        </div>
-
-        <span className="text-[11px] text-[var(--accent)] font-bold px-2">
-          {totalRenderedCount} סיפורים
+      {/* Active View Header + Verified-Only Toggle Strip */}
+      <div className="mx-4 my-2 px-3 py-2 rounded-2xl glass-card flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-[12px] font-bold text-[var(--accent)]">
+          {currentBottomTab === "breaking" && `מבזקים • ${totalRenderedCount} סיפורים`}
+          {currentBottomTab === "stories" && `כתבות עומק (800+ מילים) • ${totalRenderedCount} כתבות`}
+          {currentBottomTab === "saved" && `שמורים • ${totalRenderedCount} כתבות`}
         </span>
+
+        {currentBottomTab === "breaking" && (
+          <button
+            type="button"
+            onClick={() =>
+              handleSetNoiseFilter(
+                prefs.noiseFilter === "verified_or_deep" ? "all" : "verified_or_deep"
+              )
+            }
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-semibold transition border ${
+              prefs.noiseFilter === "verified_or_deep"
+                ? "bg-[var(--accent)] text-slate-950 font-bold border-transparent shadow-sm"
+                : "bg-[var(--glass-subtle)] text-[var(--text-secondary)] border-[var(--glass-border)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            מאומתים בלבד (2+ מקורות)
+          </button>
+        )}
       </div>
 
       {/* Top Bento Row (Daily Pulse + Implicit Suggestion / Personalization Controls) */}
-      {currentBottomTab === "feed" && !isLoading && (
+      {currentBottomTab === "breaking" && !isLoading && (
         <BentoPulseRow
           pulseStories={primaryStories.length > 0 ? primaryStories : backfillStories}
           followedCount={totalFollowedCount}
@@ -484,7 +488,7 @@ export default function Home() {
                   לא נמצאו כתבות בסינון זה
                 </p>
                 <p className="text-xs mt-1">
-                  נסה לעבור למצב &quot;הכל כולל מבזקים&quot; או לחזור ל&quot;הכל&quot;
+                  נסה לבחור קטגוריה אחרת או לכבות את סינון &quot;מאומתים בלבד&quot;
                 </p>
               </>
             )}
