@@ -36,7 +36,9 @@ import {
 import { verifyGroundedHebrewOutput } from "../../src/scripts/engine/synthesizeHebrew.mjs";
 import { filterStoriesForView } from "../../src/lib/storyFilters.ts";
 
-const OUT_FEED_PATH = path.join(process.cwd(), "out/feeds/all.json");
+const OUT_FEED_PATH = process.env.FEED_AUDIT_PATH
+  ? path.resolve(process.cwd(), process.env.FEED_AUDIT_PATH)
+  : path.join(process.cwd(), "out/feeds/all.json");
 const OUT_HTML_PATH = path.join(process.cwd(), "out/index.html");
 
 const WORLD_FOOTBALL_BADGES = new Set([
@@ -66,7 +68,7 @@ function loadLiveOutFeed() {
   return parsed;
 }
 
-describe("Live Production Feed Quality Gate (out/feeds/all.json — 10 Real-Content Invariants)", () => {
+describe("Live Production Feed Quality Gate (out/feeds/all.json — 11 Real-Content Invariants)", () => {
   it("1. Routes all European/World football into uefa-tournaments so 'כדורגל אירופי ועולמי' is never empty", () => {
     const { stories } = loadLiveOutFeed();
     const misrouted = stories
@@ -376,6 +378,28 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 10 Real-Cont
     if (fs.existsSync(OUT_HTML_PATH)) {
       const html = fs.readFileSync(OUT_HTML_PATH, "utf8");
       assert.equal(html.includes("Tier 1"), false, "Built UI HTML must never contain Tier 1 pills");
+    }
+  });
+
+  it("11. Enforces core sports category representation and post-cron wall-clock feed freshness", () => {
+    const { generatedAt, stories } = loadLiveOutFeed();
+    const categoriesPresent = new Set(stories.map((s) => s.category));
+    assert.ok(categoriesPresent.has("uefa-tournaments"), "Feed must contain uefa-tournaments stories");
+    assert.ok(categoriesPresent.has("israeli-football"), "Feed must contain israeli-football stories");
+    assert.ok(categoriesPresent.has("nba"), "Feed must contain nba stories");
+
+    if (process.env.ENFORCE_LIVE_FRESHNESS === "1") {
+      const now = Date.now();
+      const newestTs = Math.max(...stories.map((s) => Number(s.pubDateTimestamp || 0)));
+      const genTs = generatedAt ? new Date(generatedAt).getTime() : newestTs;
+      assert.ok(
+        now - genTs <= 30 * 60 * 1000,
+        `Post-cron feed snapshot is stale (generatedAt=${generatedAt})`
+      );
+      assert.ok(
+        now - newestTs <= 6 * 3600 * 1000,
+        `Newest story in live feed is >6h old (${Math.round((now - newestTs) / 3600000)}h)`
+      );
     }
   });
 });

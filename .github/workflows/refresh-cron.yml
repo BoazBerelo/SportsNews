@@ -27,3 +27,9 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: node src/scripts/fetchAndCluster.mjs
+
+      - name: Run Post-Sync Live Feed Content Quality Gate
+        env:
+          FEED_AUDIT_PATH: public/feeds/all.json
+          ENFORCE_LIVE_FRESHNESS: "1"
+        run: npm run test:live

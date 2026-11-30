@@ -1,0 +1,41 @@
+name: SportPulse Full QA & E2E CI Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  qa-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium Browser
+        run: npx playwright install --with-deps chromium
+
+      - name: TypeScript Strict Check
+        run: npx tsc --noEmit
+
+      - name: Engine, Simulator & Chaos Suite
+        run: npm run test:engine
+
+      - name: Static Production Build
+        run: npm run build
+
+      - name: UI Contract & Static DOM Suite
+        run: npm run test:ui
+
+      - name: Real-Browser Playwright E2E Suite
+        run: npm run test:e2e

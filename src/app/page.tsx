@@ -174,7 +174,10 @@ export default function Home() {
   // CDN-first instant load + non-blocking real-time Firestore sync + failsafe loading timeout
   useEffect(() => {
     let mounted = true;
-    let receivedRealtimeSync = false;
+    // WHY: Only a non-empty real-time Firestore snapshot may supersede CDN hydration; an early
+    // empty/offline snapshot must never cause `/feeds/all.json` stories to be discarded.
+    let receivedNonEmptyRealtimeSync = false;
+    let cdnResolved = false;
 
     const loadingFailsafe = setTimeout(() => {
       if (mounted) setIsLoading(false);
@@ -185,38 +188,47 @@ export default function Home() {
       if (mounted) setNowTs(Date.now());
     }, 60_000);
 
-    getStoriesFromCdnFeed("all", 4000).then((cdnStories) => {
-      if (!mounted || receivedRealtimeSync) return;
-      const freshCdn = (cdnStories || []).filter((st) => isFreshRealStory(st));
-      if (freshCdn.length > 0) {
-        setStories(freshCdn);
-        setIsLoading(false);
-        try {
-          localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(freshCdn));
-        } catch {
-          // Ignore storage errors
+    getStoriesFromCdnFeed("all", 4000)
+      .then((cdnStories) => {
+        cdnResolved = true;
+        if (!mounted || receivedNonEmptyRealtimeSync) return;
+        const freshCdn = (cdnStories || []).filter((st) => isFreshRealStory(st));
+        if (freshCdn.length > 0) {
+          clearTimeout(loadingFailsafe);
+          setStories(freshCdn);
+          setIsLoading(false);
+          try {
+            localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(freshCdn));
+          } catch {
+            // Ignore storage errors
+          }
         }
-      }
-    });
+      })
+      .catch(() => {
+        cdnResolved = true;
+      });
 
     const unsubscribe = subscribeToStories(
       (firestoreStories) => {
         if (!mounted) return;
-        receivedRealtimeSync = true;
-        clearTimeout(loadingFailsafe);
         const fresh = (firestoreStories || []).filter((st) => isFreshRealStory(st));
         if (fresh.length > 0) {
+          receivedNonEmptyRealtimeSync = true;
+          clearTimeout(loadingFailsafe);
           setStories(fresh);
+          setIsLoading(false);
           try {
             localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
           } catch {
             // Ignore storage errors
           }
+        } else if (cdnResolved) {
+          clearTimeout(loadingFailsafe);
+          setIsLoading(false);
         }
-        setIsLoading(false);
       },
       () => {
-        if (mounted) {
+        if (mounted && cdnResolved) {
           clearTimeout(loadingFailsafe);
           setIsLoading(false);
         }

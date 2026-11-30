@@ -17,6 +17,8 @@ const CYRILLIC_REGEX = /[\u0400-\u04ff]/;
 const FOREIGN_SCRIPT_LETTER_REGEX = /(?!\p{Script=Hebrew})(?!\p{Script=Latin})\p{L}/u;
 // WHY: Catches broken model outputs like "אספיליקueta" while still allowing standalone acronyms like "NBA" or "ב-NBA".
 const MIXED_SCRIPT_INSIDE_WORD_REGEX = /[\u0590-\u05ff][a-zA-Z]|[a-zA-Z][\u0590-\u05ff]/;
+// WHY: Catches accidental missing spaces between numbers and Hebrew words (e.g. "500ערי").
+const GLUED_DIGIT_HEBREW_REGEX = /\d[\u0590-\u05ff]{2,}/;
 
 // WHY: Israeli Winner/Toto betting-odds promos and quiz fillers publish under regular article URLs
 // and must be dropped at ingestion so commercial odds never pollute sports journalism.
@@ -107,11 +109,15 @@ export function validateHebrewText(text = "") {
   if (MIXED_SCRIPT_INSIDE_WORD_REGEX.test(str)) {
     issues.push("contains mixed Latin/Hebrew characters glued inside a single token");
   }
+  if (GLUED_DIGIT_HEBREW_REGEX.test(str)) {
+    issues.push("contains digits glued directly to Hebrew letters without whitespace");
+  }
   return { valid: issues.length === 0, issues };
 }
 
 /**
- * Deterministically strip stray non-Hebrew/non-Latin letters (CJK, Arabic, Cyrillic, Thai, etc.) and collapse repeated whitespace.
+ * Deterministically strip stray non-Hebrew/non-Latin letters (CJK, Arabic, Cyrillic, Thai, etc.),
+ * separate glued digits from Hebrew words (e.g. "500ערי" -> "500 ערי"), and collapse repeated whitespace.
  * @param {string} text
  * @returns {string}
  */
@@ -119,6 +125,7 @@ export function sanitizeHebrewText(text = "") {
   return String(text || "")
     .replace(/[\u3000-\u9fff\uff00-\uffef]+/gu, "")
     .replace(/(?:(?!\p{Script=Hebrew})(?!\p{Script=Latin})\p{L})+/gu, "")
+    .replace(/(\d)([\u0590-\u05ff]{2,})/g, "$1 $2")
     .replace(/\s+/g, " ")
     .trim();
 }

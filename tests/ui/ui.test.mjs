@@ -285,6 +285,7 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
     const cardSource = fs.readFileSync(path.join(ROOT_DIR, "src/components/StoryCard.tsx"), "utf8");
 
     assert.ok(pageSource.includes("getStoriesFromCdnFeed"));
+    assert.ok(pageSource.includes("receivedNonEmptyRealtimeSync"));
     assert.ok(pageSource.includes("sportpulse_cached_stories_v14"));
     assert.ok(pageSource.includes('useState<FeedTab>("breaking")'));
     assert.equal(pageSource.includes("הכל כולל מבזקים"), false);
@@ -480,6 +481,7 @@ describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-
     assert.ok(onboardingSrc.includes("safe-area-inset-bottom"));
     assert.equal(onboardingSrc.includes("fixed bottom-0"), false);
     assert.equal(cardSrc.includes("Tier 1"), false);
+    assert.ok(cardSrc.includes("סיקור בינלאומי מאת"));
     assert.equal(modalSrc.includes("Tier 1"), false);
     assert.ok(headerSrc.includes("החלף מצב תצוגה"));
     assert.ok(modalSrc.includes("השורה התחתונה (TL;DR)"));
