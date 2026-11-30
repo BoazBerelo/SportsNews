@@ -24,7 +24,9 @@ export type FeedTab = "breaking" | "stories" | "saved";
 export function isLiveTickerStory(story: Pick<Story, "eventPhase" | "headline">): boolean {
   if (!story) return false;
   if (story.eventPhase === "live") return true;
-  return /^(?:חי\b|שידור חי|דקה \d+|מחצית|רבע \d+)/.test(String(story.headline || "").trim());
+  return /^(?:חי(?=[\s:|\-]|$)|שידור חי|דקה \d+|מחצית|רבע \d+)/.test(
+    String(story.headline || "").trim()
+  );
 }
 
 /**

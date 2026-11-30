@@ -216,7 +216,7 @@ export function isOffTopicOrPromo(url = "", text = "", wordCount = 999) {
 }
 
 /**
- * Validate a serialized Story object against the v7 Data Contract before saving.
+ * Validate a serialized Story object against the Data Contract before saving.
  * @param {object} story
  * @returns {{ valid: boolean, errors: string[] }}
  */

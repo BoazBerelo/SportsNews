@@ -356,7 +356,7 @@ export function detectArticleKind(article) {
 export function extractLiveMinute(headline = "") {
   const h = String(headline || "").trim();
   if (!h) return -1;
-  if (/(?:\bסיום\b|\(סיום\)|\bfull[- ]?time\b|\bFT\b)/i.test(h)) return 999;
+  if (/(?:(?:^|[\s(:])סיום(?:$|[\s):,])|\bfull[- ]?time\b|\bFT\b)/i.test(h)) return 999;
 
   const minMatch = h.match(/(?:דקה\s*(\d{1,3})(?:\+(\d{1,2}))?|(\d{1,3})(?:\+(\d{1,2}))?\s*')/i);
   if (minMatch) {
@@ -381,9 +381,9 @@ export function extractLiveMinute(headline = "") {
  */
 export function stripLiveNoiseForMatchKey(text = "") {
   return String(text || "")
-    .replace(/\b(?:שידור חי|חי|מחצית)\b/gi, " ")
-    .replace(/דקה\s*\d{1,3}(?:\+\d{1,2})?/gi, " ")
-    .replace(/רבע\s*\d/gi, " ")
+    .replace(/(?<![\u0590-\u05ffa-z0-9_])(?:שידור חי|חי|מחצית)(?![\u0590-\u05ffa-z0-9_])\s*:?/gi, " ")
+    .replace(/דקה\s*\d{1,3}(?:\+\d{1,2})?\s*:?/gi, " ")
+    .replace(/רבע\s*\d\s*:?/gi, " ")
     .replace(/\b\d{1,3}\s*[:\-]\s*\d{1,3}\b/g, " ")
     .replace(/\s+/g, " ")
     .trim();

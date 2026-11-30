@@ -11,11 +11,13 @@ import assert from "node:assert/strict";
 import {
   extractEventDeterministic,
   extractArticleEventsWithGemini,
+  extractLiveMinute,
   extractNormalizedContentTokens,
   detectArticleKind,
   detectExplicitCompetitionBadge,
   canonicalizeEntityKeys,
   mapExtractionBatchItems,
+  stripLiveNoiseForMatchKey,
   detectEventPhase,
   detectSubEventType,
   normalizeStoryCategory,
@@ -1307,6 +1309,10 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
     const { clusters } = runDeterministicClustering(articles);
     assert.equal(clusters.length, 1);
     assert.equal(clusters[0].length, 2);
+
+    assert.equal(extractLiveMinute("סיום: ברצלונה - דפורטיבו 3:1"), 999);
+    assert.equal(stripLiveNoiseForMatchKey("חי: מכבי חיפה - ברצלונה 1:0"), "מכבי חיפה - ברצלונה");
+    assert.equal(stripLiveNoiseForMatchKey("מחצית בלונדון: ארסנל - סיטי 0:0"), "בלונדון: ארסנל - סיטי");
 
     const capped = applyClusterCapsAndOrigin(clusters[0]);
     assert.equal(capped.articles[0].headline, "דקה 60: דפורטיבו - ברצלונה 3:1");

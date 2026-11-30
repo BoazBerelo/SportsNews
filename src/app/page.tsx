@@ -73,7 +73,7 @@ export default function Home() {
     });
   }, []);
 
-  // Hydrate theme, local user preferences, saved bookmarks, and v13 cache cleanly on mount
+  // Hydrate theme, local user preferences, saved bookmarks, and v14 cache cleanly on mount
   useEffect(() => {
     try {
       const storedTheme = localStorage.getItem(THEME_STORAGE_KEY);

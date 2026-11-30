@@ -14,6 +14,7 @@ import { JSDOM } from "jsdom";
 
 import {
   isFreshRealStory,
+  isLiveTickerStory,
   filterStoriesForView,
   formatRelativeHebrewTime,
   MAX_STORY_AGE_MS,
@@ -137,6 +138,17 @@ describe("Client Story Freshness & View Filters (storyFilters.ts)", () => {
       pubDateTimestamp: NOW - 4 * 3600 * 1000,
     };
     assert.equal(isFreshRealStory(liveArsenal4h, NOW), false);
+
+    // Colon-prefixed Hebrew live tickers without explicit eventPhase must also expire cleanly
+    const legacyLiveColon = {
+      ...freshMinimalStory,
+      id: "cluster-live-colon-4h",
+      headline: "חי: ארסנל - מנ. סיטי 0:0",
+      pubDateTimestamp: NOW - 4 * 3600 * 1000,
+    };
+    assert.equal(isLiveTickerStory({ headline: "חי: ארסנל - מנ. סיטי 0:0" }), true);
+    assert.equal(isLiveTickerStory({ headline: "חיפה ניצחה 0:2" }), false);
+    assert.equal(isFreshRealStory(legacyLiveColon, NOW), false);
 
     const regularBreaking4h = {
       ...freshMinimalStory,
