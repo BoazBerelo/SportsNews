@@ -9,7 +9,10 @@
 import { getSourceMeta } from "./sourcesRegistry.mjs";
 import {
   canonicalizeEntityKeys,
+  detectEventPhase,
+  extractLiveMinute,
   extractNormalizedContentTokens,
+  stripLiveNoiseForMatchKey,
 } from "./extractEvent.mjs";
 import { callGeminiJson, DEFAULT_GEMINI_MODELS } from "./geminiClient.mjs";
 
@@ -101,11 +104,10 @@ export const EVENT_PHASE_RANK = {
   pre_match: 0,
 };
 
-const INCIDENT_SUB_EVENTS = new Set([
+const STRICT_INCIDENT_SUB_EVENTS = new Set([
   "fan_violence_incident",
   "injury_report",
   "off_pitch_drama",
-  "transfer_contract",
 ]);
 
 /**
@@ -148,12 +150,27 @@ export function canArticlesPotentiallyMerge(a, b) {
   if ((a.sport || "football") !== (b.sport || "football")) return false;
   if ((a.gender || "men") !== (b.gender || "men")) return false;
 
-  // WHY: Isolate off-pitch violence, player injuries, personal controversies, and contract/transfer
-  // negotiations into dedicated stories instead of burying them inside match scoreline recaps.
+  // WHY: Isolate off-pitch violence, player injuries, and personal controversies into dedicated
+  // stories; isolate contract/transfer pieces against actual match/result coverage, while letting
+  // non-match `general_news` vs LLM-guessed `transfer_contract` defer to Stage B Pairwise Judge.
   const subA = a.subEventType || "general_news";
   const subB = b.subEventType || "general_news";
-  if ((INCIDENT_SUB_EVENTS.has(subA) || INCIDENT_SUB_EVENTS.has(subB)) && subA !== subB) {
+  if ((STRICT_INCIDENT_SUB_EVENTS.has(subA) || STRICT_INCIDENT_SUB_EVENTS.has(subB)) && subA !== subB) {
     return false;
+  }
+  const phaseA = a.eventPhase || "general";
+  const phaseB = b.eventPhase || "general";
+  if ((subA === "transfer_contract" || subB === "transfer_contract") && subA !== subB) {
+    if (
+      subA === "match_coverage" ||
+      subB === "match_coverage" ||
+      phaseA === "live" ||
+      phaseB === "live" ||
+      phaseA === "final_result" ||
+      phaseB === "final_result"
+    ) {
+      return false;
+    }
   }
 
   // WHY: Prevent off-pitch financial/bonus/contract articles from merging into
@@ -237,6 +254,46 @@ export function computePairSimilarity(a, b) {
   return { score: Math.min(1, dice + boost), mode: "fingerprint" };
 }
 
+/** Maximum client/engine retention age for in-progress live tickers (2.5 hours). */
+export const MAX_LIVE_TICKER_AGE_MS = 2.5 * 3600 * 1000;
+
+/**
+ * Determine whether two live tickers/stories describe the exact same ongoing match
+ * even when evolving minutes (`דקה 59` vs `דקה 60`) or changing live scorelines (`4:1` vs `3:1`)
+ * alter the literal headline text.
+ * WHY: Prevents duplicate cards for the same live match across different minutes/sources.
+ * @param {object} a
+ * @param {object} b
+ * @returns {boolean}
+ */
+export function isSameLiveMatch(a, b) {
+  if (!a || !b) return false;
+  const phaseA = a.eventPhase || detectEventPhase(a);
+  const phaseB = b.eventPhase || detectEventPhase(b);
+  if (phaseA !== "live" || phaseB !== "live") return false;
+  if ((a.sport || "football") !== (b.sport || "football")) return false;
+  if ((a.gender || "men") !== (b.gender || "men")) return false;
+
+  const tsA = a.pubDateTimestamp || 0;
+  const tsB = b.pubDateTimestamp || 0;
+  if (tsA > 0 && tsB > 0 && Math.abs(tsA - tsB) > 4 * 3600 * 1000) {
+    return false;
+  }
+
+  const entA = new Set(canonicalizeEntityKeys(a.entityKeys || [], getPersonIds(a)));
+  const entB = new Set(canonicalizeEntityKeys(b.entityKeys || [], getPersonIds(b)));
+  if (countSetOverlap(entA, entB) >= 2) {
+    return true;
+  }
+
+  const tokA = new Set(extractNormalizedContentTokens(stripLiveNoiseForMatchKey(a.headline || "")));
+  const tokB = new Set(extractNormalizedContentTokens(stripLiveNoiseForMatchKey(b.headline || "")));
+  if (tokA.size < 2 || tokB.size < 2) return false;
+  const ov = countSetOverlap(tokA, tokB);
+  const dice = (2 * ov) / (tokA.size + tokB.size);
+  return ov >= 2 && dice >= 0.5;
+}
+
 /**
  * Find candidate pairs within structural constraints exceeding similarity threshold.
  * @param {object[]} articles
@@ -248,6 +305,10 @@ export function findCandidatePairs(articles, threshold = 0.74) {
   for (let i = 0; i < articles.length; i++) {
     for (let j = i + 1; j < articles.length; j++) {
       if (!canArticlesPotentiallyMerge(articles[i], articles[j])) continue;
+      if (isSameLiveMatch(articles[i], articles[j])) {
+        candidates.push({ i, j, similarity: 0.99 });
+        continue;
+      }
       const { score, mode } = computePairSimilarity(articles[i], articles[j]);
       // Scale threshold cleanly when running offline multilingual fingerprint mode without dense embeddings
       const effectiveThreshold = mode === "embedding" ? threshold : Math.min(0.32, threshold * 0.48);
@@ -271,6 +332,7 @@ export function findCandidatePairs(articles, threshold = 0.74) {
  */
 export function judgePairDeterministic(a, b) {
   if (!canArticlesPotentiallyMerge(a, b)) return false;
+  if (isSameLiveMatch(a, b)) return true;
 
   const entA = new Set(canonicalizeEntityKeys(a.entityKeys || [], getPersonIds(a)));
   const entB = new Set(canonicalizeEntityKeys(b.entityKeys || [], getPersonIds(b)));
@@ -369,15 +431,28 @@ export async function judgeCandidatePairsWithGemini(
 ) {
   if (!Array.isArray(pairs) || pairs.length === 0) return [];
 
-  const shortlisted = pairs
+  const shortlistedAll = pairs
     .filter((p) => canArticlesPotentiallyMerge(articles[p.i], articles[p.j]))
     .slice(0, 120);
 
-  if (!apiKey || shortlisted.length === 0) {
-    return shortlisted.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]));
+  // Auto-accept deterministic same-match live tickers so score/minute drift never splits cards or wastes AI tokens
+  const acceptedAll = [];
+  const shortlisted = [];
+  for (const p of shortlistedAll) {
+    if (isSameLiveMatch(articles[p.i], articles[p.j])) {
+      acceptedAll.push(p);
+    } else {
+      shortlisted.push(p);
+    }
   }
 
-  const acceptedAll = [];
+  if (!apiKey || shortlisted.length === 0) {
+    return [
+      ...acceptedAll,
+      ...shortlisted.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j])),
+    ];
+  }
+
   const CHUNK_SIZE = 20;
 
   for (let start = 0; start < shortlisted.length; start += CHUNK_SIZE) {
@@ -413,7 +488,8 @@ export async function judgeCandidatePairsWithGemini(
     const prompt = `Strict Same-Event Judge for a sports aggregator.
 Copy "pairKey" VERBATIM from each input pair (never renumber, truncate, or invent keys).
 For each candidate pair decide "sameEvent": true when both articles cover the EXACT SAME real-world event or direct reactions/angles of that same event:
-- Same single match (including different recaps or match-specific tactical analysis)
+- Same single match (including different recaps, tactical analysis, OR live tickers of the same match at different minutes/scores such as minute 59 4:1 vs minute 60 3:1)
+- Same player injury report or medical diagnosis across outlets
 - Same off-pitch fan clash or travel incident (e.g. airport clashes around the same tie, or bus rock-throwing incident across outlets)
 - Same player bonus/contract milestone or same personal/coach controversy
 - Multiple previews of the same coach's debut at the same club (ONLY if the match has not finished yet).
@@ -482,9 +558,16 @@ export function applyClusterCapsAndOrigin(
   const pool = activeArticles.length > 0 ? activeArticles : clusterArticles;
 
   const prioritized = [...pool].sort((a, b) => {
-    const rankA = EVENT_PHASE_RANK[a.eventPhase || "general"] ?? EVENT_PHASE_RANK.general;
-    const rankB = EVENT_PHASE_RANK[b.eventPhase || "general"] ?? EVENT_PHASE_RANK.general;
+    const phaseA = a.eventPhase || "general";
+    const phaseB = b.eventPhase || "general";
+    const rankA = EVENT_PHASE_RANK[phaseA] ?? EVENT_PHASE_RANK.general;
+    const rankB = EVENT_PHASE_RANK[phaseB] ?? EVENT_PHASE_RANK.general;
     if (rankB !== rankA) return rankB - rankA;
+
+    if (phaseA === "live" && phaseB === "live") {
+      const minDiff = extractLiveMinute(b.headline) - extractLiveMinute(a.headline);
+      if (minDiff !== 0) return minDiff;
+    }
 
     const vagueA = isVagueHeadline(a.headline);
     const vagueB = isVagueHeadline(b.headline);
@@ -518,7 +601,8 @@ export function applyClusterCapsAndOrigin(
 }
 
 /**
- * Remove standalone obsolete live tickers (>3h old) and standalone pre-match/live clusters
+ * Remove standalone obsolete live tickers (>2.5h old), deduplicate surviving same-match live
+ * cards (keeping the highest-minute/newest card), and drop standalone pre-match/live clusters
  * whose teams already have a newer `final_result` cluster in the curated feed.
  * @param {object[]} stories
  * @param {number} [now=Date.now()]
@@ -526,15 +610,14 @@ export function applyClusterCapsAndOrigin(
  */
 export function suppressSupersededPreMatchClusters(stories, now = Date.now()) {
   if (!Array.isArray(stories) || stories.length === 0) return [];
-  const THREE_HOURS_MS = 3 * 3600 * 1000;
 
   const finalClusters = stories.filter(
     (s) => s.eventPhase === "final_result" && Array.isArray(s.entityKeys) && s.entityKeys.length >= 2
   );
 
-  return stories.filter((st) => {
-    const phase = st.eventPhase || "general";
-    if (phase === "live" && now - (st.pubDateTimestamp || 0) > THREE_HOURS_MS) {
+  const nonExpired = stories.filter((st) => {
+    const phase = st.eventPhase || detectEventPhase(st);
+    if (phase === "live" && now - (st.pubDateTimestamp || 0) > MAX_LIVE_TICKER_AGE_MS) {
       return false;
     }
 
@@ -555,6 +638,31 @@ export function suppressSupersededPreMatchClusters(stories, now = Date.now()) {
     }
 
     return true;
+  });
+
+  // Deduplicate surviving live stories covering the same ongoing match (keep highest minute / newest)
+  const outranksLive = (a, b, idxA, idxB) => {
+    const minA = extractLiveMinute(a.headline);
+    const minB = extractLiveMinute(b.headline);
+    if (minA !== minB) return minA > minB;
+    const tsA = a.pubDateTimestamp || 0;
+    const tsB = b.pubDateTimestamp || 0;
+    if (tsA !== tsB) return tsA > tsB;
+    const indepA = a.independentSourceCount || a.articles?.length || 1;
+    const indepB = b.independentSourceCount || b.articles?.length || 1;
+    if (indepA !== indepB) return indepA > indepB;
+    return idxA < idxB;
+  };
+
+  return nonExpired.filter((st, idx) => {
+    const phase = st.eventPhase || detectEventPhase(st);
+    if (phase !== "live") return true;
+    return !nonExpired.some((other, otherIdx) => {
+      if (otherIdx === idx) return false;
+      const otherPhase = other.eventPhase || detectEventPhase(other);
+      if (otherPhase !== "live") return false;
+      return isSameLiveMatch(st, other) && outranksLive(other, st, otherIdx, idx);
+    });
   });
 }
 

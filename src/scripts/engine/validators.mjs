@@ -216,7 +216,7 @@ export function isOffTopicOrPromo(url = "", text = "", wordCount = 999) {
 }
 
 /**
- * Validate a serialized Story object against the v7 Data Contract before saving.
+ * Validate a serialized Story object against the Data Contract before saving.
  * @param {object} story
  * @returns {{ valid: boolean, errors: string[] }}
  */
@@ -229,6 +229,12 @@ export function validateStoryContract(story) {
     if (!story[field] || typeof story[field] !== "string") {
       errors.push(`missing or invalid string field: ${field}`);
     }
+  }
+  if (
+    story.articleKind !== undefined &&
+    !["single_event", "roundup_multi_event", "feature_opinion"].includes(story.articleKind)
+  ) {
+    errors.push(`invalid articleKind enum: ${story.articleKind}`);
   }
   if (!Array.isArray(story.articles) || story.articles.length === 0) {
     errors.push("story.articles must be a non-empty array");

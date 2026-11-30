@@ -2,6 +2,14 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.3] - 2026-11-30 (`fix/live-ticker-staleness-and-dedupe`)
+
+### Fixed
+- **Live Match Ticker Deduplication & Highest-Minute Priority (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/clusterEngine.mjs`)**: Added `extractLiveMinute()`, `stripLiveNoiseForMatchKey()`, and `isSameLiveMatch()` so evolving live updates for the same match (e.g. `דקה 59: 4:1` + `דקה 60: 3:1`) deterministically merge into a single cluster led by the highest-minute update, and `suppressSupersededPreMatchClusters()` tightens live expiry to `2.5h` (`MAX_LIVE_TICKER_AGE_MS`) while deduplicating surviving same-match live cards.
+- **Live-Blog URL Cache Busting & Enum/Schedule Guards (`src/scripts/fetchAndCluster.mjs`, `src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/validators.mjs`)**: Added `shouldBustRawCache()` so cached `live` or headline-mutating URLs re-fetch and re-extract cleanly instead of freezing stale tickers; validated `VALID_ARTICLE_KINDS` in both Gemini mapping (`mapExtractionBatchItems`) and `validateStoryContract()`; detected leading kickoff times (`01:00: ...`) as `pre_match`; bumped `SCHEMA_VERSION = 14`, `EXTRACTION_VERSION = 11`, and `STORIES_CACHE_KEY = "sportpulse_cached_stories_v14"`.
+- **Client-Side 2.5h Live Expiry & Dynamic Relative Timestamps (`src/lib/storyFilters.ts`, `src/lib/firestoreService.ts`, `src/components/StoryCard.tsx`, `src/app/page.tsx`)**: Added `isLiveTickerStory()` + `MAX_LIVE_TICKER_AGE_MS` enforcement in both `isFreshRealStory()` and Firestore ingestion, plus hydration-safe `formatRelativeHebrewTime()` ticking every 60 seconds so cards and header freshness never freeze stale `"לפני 10 דק׳"` / `"עודכן עכשיו מסונכרן"` labels hours later.
+- **Off-Peak Cron Staggering (`.github/workflows/refresh-cron.yml`)**: Moved scheduled syncs from `*/30 * * * *` to `7,27,47 * * * *` to avoid GitHub Actions `:00/:30` throttling during evening matches.
+
 ## [0.5.2] - 2026-11-29 (`feat/content-qa-coverage-and-badge-guards`)
 
 ### Fixed & Hardened

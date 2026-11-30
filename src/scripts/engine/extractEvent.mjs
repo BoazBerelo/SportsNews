@@ -30,6 +30,13 @@ export const VALID_SUB_EVENT_TYPES = new Set([
   "general_news",
 ]);
 
+/** Canonical article kinds accepted from Gemini or deterministic extractors. */
+export const VALID_ARTICLE_KINDS = new Set([
+  "single_event",
+  "roundup_multi_event",
+  "feature_opinion",
+]);
+
 // WHY: Reject generic league/sport slugs if Gemini mistakenly places them inside club `entityKeys`,
 // without maintaining any static player or club list.
 const GENERIC_NON_CLUB_ENTITY_SLUGS = new Set([
@@ -341,6 +348,48 @@ export function detectArticleKind(article) {
 }
 
 /**
+ * Extract numeric match progress minute/milestone from a live ticker headline so higher-minute
+ * updates (e.g., "דקה 60") always beat earlier snapshots ("דקה 59").
+ * @param {string} [headline=""]
+ * @returns {number} Minute value (e.g., 45 for halftime, 999 for full-time), or -1 if absent.
+ */
+export function extractLiveMinute(headline = "") {
+  const h = String(headline || "").trim();
+  if (!h) return -1;
+  if (/(?:(?:^|[\s(:])סיום(?:$|[\s):,])|\bfull[- ]?time\b|\bFT\b)/i.test(h)) return 999;
+
+  const minMatch = h.match(/(?:דקה\s*(\d{1,3})(?:\+(\d{1,2}))?|(\d{1,3})(?:\+(\d{1,2}))?\s*')/i);
+  if (minMatch) {
+    const base = Number(minMatch[1] || minMatch[3] || 0);
+    const added = Number(minMatch[2] || minMatch[4] || 0);
+    return base + added;
+  }
+
+  if (/(?:^|[\s(])(?:מחצית|half[- ]?time|\bHT\b)(?:$|[\s):])/i.test(h)) return 45;
+
+  const quarterMatch = h.match(/רבע\s*(\d)/);
+  if (quarterMatch) return Number(quarterMatch[1]) * 12;
+
+  return -1;
+}
+
+/**
+ * Strip transient live-ticker markers ("דקה 59", "חי", "מחצית") and live scorelines ("4:1", "3-1")
+ * so two evolving snapshots of the same ongoing match produce matching club/event tokens.
+ * @param {string} [text=""]
+ * @returns {string}
+ */
+export function stripLiveNoiseForMatchKey(text = "") {
+  return String(text || "")
+    .replace(/(?<![\u0590-\u05ffa-z0-9_])(?:שידור חי|חי|מחצית)(?![\u0590-\u05ffa-z0-9_])\s*:?/gi, " ")
+    .replace(/דקה\s*\d{1,3}(?:\+\d{1,2})?\s*:?/gi, " ")
+    .replace(/רבע\s*\d\s*:?/gi, " ")
+    .replace(/\b\d{1,3}\s*[:\-]\s*\d{1,3}\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
  * Detect structural match/event lifecycle phase (`live`, `final_result`, `aftermath`,
  * `pre_match`, or `general`) from headline and lead without club hardcoding.
  * WHY: Ensures finished match recaps (`1:3`) always replace stale pre-match previews
@@ -382,8 +431,9 @@ export function detectEventPhase(article) {
     return "aftermath";
   }
 
-  // 4. Pre-match preview cues
+  // 4. Pre-match preview cues (including leading schedule kickoff times like "01:00: ...")
   if (
+    /^\d{1,2}:\d{2}\s*:/.test(head) ||
     /(?:לקראת|מתכוננת|מוכן לבכורה|עשוי לפתוח|בסגל למשחק|צפוי לפתוח|באה לטיול|הדרבי.*חוזר|סופרת לאחור|תתארח אצל|\bpreview\b|\bcould miss\b|\bahead of\b|\bprepares for\b|\bready for debut\b)/i.test(
       headAndLead
     )
@@ -694,7 +744,7 @@ export function mapExtractionBatchItems(items, batch) {
 
       extractedById.set(art.id, {
         isOffTopicOrBetting: Boolean(item.isOffTopicOrBetting),
-        articleKind: item.articleKind,
+        articleKind: VALID_ARTICLE_KINDS.has(item.articleKind) ? item.articleKind : undefined,
         eventPhase: VALID_EVENT_PHASES.has(item.eventPhase) ? item.eventPhase : undefined,
         subEventType: VALID_SUB_EVENT_TYPES.has(item.subEventType) ? item.subEventType : undefined,
         sport: item.sport,

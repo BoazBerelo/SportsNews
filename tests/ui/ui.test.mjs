@@ -14,7 +14,9 @@ import { JSDOM } from "jsdom";
 
 import {
   isFreshRealStory,
+  isLiveTickerStory,
   filterStoriesForView,
+  formatRelativeHebrewTime,
   MAX_STORY_AGE_MS,
 } from "../../src/lib/storyFilters.ts";
 import {
@@ -112,6 +114,51 @@ describe("Client Story Freshness & View Filters (storyFilters.ts)", () => {
       articles: [baseArticle],
     };
     assert.equal(isFreshRealStory(freshMinimalStory, NOW), true);
+
+    // Live match tickers expire on client after 2.5h even if cron was throttled,
+    // while regular breaking news stays fresh for >2.5h.
+    const liveArsenal1h = {
+      id: "cluster-live-1h",
+      headline: "דקה 6: ארסנל - מנ. סיטי 0:0",
+      summary: "תיאור משחק חי",
+      imageUrl: "/default-story-bg.jpg",
+      category: "uefa-tournaments",
+      categoryLabel: "כדורגל אירופי ועולמי",
+      storyType: "breaking",
+      eventPhase: "live",
+      updatedAt: "לפני 10 דק׳",
+      pubDateTimestamp: NOW - 1 * 3600 * 1000,
+      articles: [baseArticle],
+    };
+    assert.equal(isFreshRealStory(liveArsenal1h, NOW), true);
+
+    const liveArsenal4h = {
+      ...liveArsenal1h,
+      id: "cluster-live-4h",
+      pubDateTimestamp: NOW - 4 * 3600 * 1000,
+    };
+    assert.equal(isFreshRealStory(liveArsenal4h, NOW), false);
+
+    // Colon-prefixed Hebrew live tickers without explicit eventPhase must also expire cleanly
+    const legacyLiveColon = {
+      ...freshMinimalStory,
+      id: "cluster-live-colon-4h",
+      headline: "חי: ארסנל - מנ. סיטי 0:0",
+      pubDateTimestamp: NOW - 4 * 3600 * 1000,
+    };
+    assert.equal(isLiveTickerStory({ headline: "חי: ארסנל - מנ. סיטי 0:0" }), true);
+    assert.equal(isLiveTickerStory({ headline: "חיפה ניצחה 0:2" }), false);
+    assert.equal(isFreshRealStory(legacyLiveColon, NOW), false);
+
+    const regularBreaking4h = {
+      ...freshMinimalStory,
+      id: "cluster-breaking-4h",
+      pubDateTimestamp: NOW - 4 * 3600 * 1000,
+    };
+    assert.equal(isFreshRealStory(regularBreaking4h, NOW), true);
+
+    assert.equal(formatRelativeHebrewTime(NOW - 10 * 60 * 1000, "לפני דקה", NOW), "לפני 10 דק׳");
+    assert.equal(formatRelativeHebrewTime(NOW - 4 * 3600 * 1000, "לפני 10 דק׳", NOW), "לפני 4 שע׳");
   });
 
   it("filters accurately across breaking, stories, saved tabs and category chips", () => {
@@ -229,18 +276,20 @@ describe("Hero Image Top-Bias Framing (No Head Cropping)", () => {
 });
 
 describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
-  it("hydrates from /feeds/all.json CDN with v13 cache, breaking default view, and error guards", () => {
+  it("hydrates from /feeds/all.json CDN with v14 cache, breaking default view, dynamic timestamps, and error guards", () => {
     const pageSource = fs.readFileSync(path.join(ROOT_DIR, "src/app/page.tsx"), "utf8");
     const serviceSource = fs.readFileSync(
       path.join(ROOT_DIR, "src/lib/firestoreService.ts"),
       "utf8"
     );
+    const cardSource = fs.readFileSync(path.join(ROOT_DIR, "src/components/StoryCard.tsx"), "utf8");
 
     assert.ok(pageSource.includes("getStoriesFromCdnFeed"));
-    assert.ok(pageSource.includes("sportpulse_cached_stories_v13"));
+    assert.ok(pageSource.includes("sportpulse_cached_stories_v14"));
     assert.ok(pageSource.includes('useState<FeedTab>("breaking")'));
     assert.equal(pageSource.includes("הכל כולל מבזקים"), false);
     assert.ok(pageSource.includes("INITIAL_LOAD_TIMEOUT_MS"));
+    assert.ok(cardSource.includes("formatRelativeHebrewTime("));
     assert.ok(serviceSource.includes("export async function getStoriesFromCdnFeed"));
     assert.ok(serviceSource.includes("onError?.(error)"));
     assert.equal(

@@ -14,7 +14,12 @@ import {
   getStoriesFromFirestore,
   getStoriesFromCdnFeed,
 } from "@/lib/firestoreService";
-import { isFreshRealStory, filterStoriesForView, FeedTab } from "@/lib/storyFilters";
+import {
+  isFreshRealStory,
+  filterStoriesForView,
+  formatRelativeHebrewTime,
+  FeedTab,
+} from "@/lib/storyFilters";
 import { ENTITY_CATALOG } from "@/lib/entityCatalog";
 import {
   applyPersonalizationAndBackfill,
@@ -29,7 +34,7 @@ import {
 } from "@/lib/personalization";
 import { Filter, Bookmark, Sparkles } from "lucide-react";
 
-const STORIES_CACHE_KEY = "sportpulse_cached_stories_v13";
+const STORIES_CACHE_KEY = "sportpulse_cached_stories_v14";
 const USER_PREFS_KEY = "sportpulse_user_prefs_v1";
 const THEME_STORAGE_KEY = "sportpulse_theme";
 const INITIAL_LOAD_TIMEOUT_MS = 6000;
@@ -46,6 +51,7 @@ export default function Home() {
   const [currentBottomTab, setCurrentBottomTab] = useState<FeedTab>("breaking");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdatedText, setLastUpdatedText] = useState("עודכן עכשיו");
+  const [nowTs, setNowTs] = useState<number | null>(null);
   const [activeModalStory, setActiveModalStory] = useState<Story | null>(null);
   const [activeModalArticle, setActiveModalArticle] = useState<SourceArticle | null>(null);
   const [savedStoryIds, setSavedStoryIds] = useState<string[]>([]);
@@ -67,7 +73,7 @@ export default function Home() {
     });
   }, []);
 
-  // Hydrate theme, local user preferences, saved bookmarks, and v13 cache cleanly on mount
+  // Hydrate theme, local user preferences, saved bookmarks, and v14 cache cleanly on mount
   useEffect(() => {
     try {
       const storedTheme = localStorage.getItem(THEME_STORAGE_KEY);
@@ -174,6 +180,11 @@ export default function Home() {
       if (mounted) setIsLoading(false);
     }, INITIAL_LOAD_TIMEOUT_MS);
 
+    setNowTs(Date.now());
+    const tickerTimer = setInterval(() => {
+      if (mounted) setNowTs(Date.now());
+    }, 60_000);
+
     getStoriesFromCdnFeed("all", 4000).then((cdnStories) => {
       if (!mounted || receivedRealtimeSync) return;
       const freshCdn = (cdnStories || []).filter((st) => isFreshRealStory(st));
@@ -215,6 +226,7 @@ export default function Home() {
     return () => {
       mounted = false;
       clearTimeout(loadingFailsafe);
+      clearInterval(tickerTimer);
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
@@ -304,10 +316,25 @@ export default function Home() {
     }));
   };
 
-  const viewFiltered = useMemo(
-    () => filterStoriesForView(stories, currentBottomTab, selectedCategory, savedStoryIds),
-    [stories, currentBottomTab, selectedCategory, savedStoryIds]
-  );
+  const viewFiltered = useMemo(() => {
+    const freshOnly =
+      nowTs === null ? stories : stories.filter((st) => isFreshRealStory(st, nowTs));
+    return filterStoriesForView(freshOnly, currentBottomTab, selectedCategory, savedStoryIds);
+  }, [stories, currentBottomTab, selectedCategory, savedStoryIds, nowTs]);
+
+  const headerUpdatedText = useMemo(() => {
+    if (nowTs === null || stories.length === 0) return lastUpdatedText;
+    const latestTs = stories.reduce(
+      (max, st) =>
+        typeof st.pubDateTimestamp === "number" && st.pubDateTimestamp > max
+          ? st.pubDateTimestamp
+          : max,
+      0
+    );
+    if (!latestTs) return lastUpdatedText;
+    const rel = formatRelativeHebrewTime(latestTs, lastUpdatedText, nowTs);
+    return rel === "עכשיו" ? "עודכן עכשיו מסונכרן" : `עודכן ${rel}`;
+  }, [stories, nowTs, lastUpdatedText]);
 
   const { primaryStories, backfillStories, isPersonalized } = useMemo(() => {
     if (currentBottomTab === "saved" || selectedCategory !== "all") {
@@ -348,7 +375,7 @@ export default function Home() {
       )}
 
       <Header
-        lastUpdatedText={lastUpdatedText}
+        lastUpdatedText={headerUpdatedText}
         isRefreshing={isRefreshing}
         onRefresh={handleRefresh}
         theme={theme}
@@ -442,6 +469,7 @@ export default function Home() {
                 isSaved={savedStoryIds.includes(story.id)}
                 onToggleSave={handleToggleSave}
                 spoilerMasked={prefs.spoilerShield && isRecentSpoilerCandidate(story)}
+                nowTs={nowTs}
               />
             ))}
 
@@ -464,6 +492,7 @@ export default function Home() {
                     isSaved={savedStoryIds.includes(story.id)}
                     onToggleSave={handleToggleSave}
                     spoilerMasked={prefs.spoilerShield && isRecentSpoilerCandidate(story)}
+                    nowTs={nowTs}
                   />
                 ))}
               </>

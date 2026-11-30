@@ -2,8 +2,8 @@ name: Auto-Refresh Sports Feeds & Stories
 
 on:
   schedule:
-    # Run every 30 minutes automatically
-    - cron: '*/30 * * * *'
+    # Run at staggered off-peak minutes every ~20m to avoid GitHub Actions :00/:30 throttling
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
     # Allows manual trigger anytime from GitHub Actions tab
 

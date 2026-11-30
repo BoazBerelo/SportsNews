@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { Story, SourceArticle } from "@/types/story";
+import { formatRelativeHebrewTime } from "@/lib/storyFilters";
 import {
   Layers,
   Clock,
@@ -25,6 +26,8 @@ interface StoryCardProps {
   onToggleSave?: (storyId: string) => void;
   /** True when Spoiler Shield should frost recent <12h result cards until tapped. */
   spoilerMasked?: boolean;
+  /** Live current epoch timestamp from parent to compute dynamic relative time. */
+  nowTs?: number | null;
 }
 
 const SOURCE_BADGE_COLORS: Record<string, string> = {
@@ -52,6 +55,7 @@ export const StoryCard: React.FC<StoryCardProps> = ({
   isSaved = false,
   onToggleSave,
   spoilerMasked = false,
+  nowTs = null,
 }) => {
   const [selectedSourceIndex, setSelectedSourceIndex] = useState(0);
   const [spoilerRevealed, setSpoilerRevealed] = useState(false);
@@ -113,7 +117,7 @@ export const StoryCard: React.FC<StoryCardProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <div className="flex items-center gap-1 bg-black/65 backdrop-blur-md px-2 py-1 rounded-full text-[11px] text-slate-200 border border-white/15">
               <Clock className="w-3 h-3 text-[#38BDF8]" />
-              <span>{story.updatedAt}</span>
+              <span>{formatRelativeHebrewTime(story.pubDateTimestamp, story.updatedAt, nowTs)}</span>
             </div>
             {onToggleSave && (
               <button
