@@ -293,11 +293,14 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
     assert.ok(cardSource.includes("formatRelativeHebrewTime("));
     assert.ok(serviceSource.includes("export async function getStoriesFromCdnFeed"));
     assert.ok(serviceSource.includes("onError?.(error)"));
-    assert.equal(
-      fs.existsSync(path.join(ROOT_DIR, "out/feeds/all.json")),
-      true,
-      "Expected out/feeds/all.json in static build output"
-    );
+    // WHY: `/public/feeds/*.json` is gitignored on clean CI checkouts, while local pre-deploy builds strictly require `out/feeds/all.json`.
+    if (!process.env.CI) {
+      assert.equal(
+        fs.existsSync(path.join(ROOT_DIR, "out/feeds/all.json")),
+        true,
+        "Expected out/feeds/all.json in static build output"
+      );
+    }
   });
 });
 
