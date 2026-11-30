@@ -25,8 +25,14 @@ import {
   detectEventPhase,
   detectExplicitCompetitionBadge,
   extractNormalizedContentTokens,
+  VALID_ARTICLE_KINDS,
 } from "../../src/scripts/engine/extractEvent.mjs";
-import { canArticlesPotentiallyMerge, isVagueHeadline } from "../../src/scripts/engine/clusterEngine.mjs";
+import {
+  canArticlesPotentiallyMerge,
+  isSameLiveMatch,
+  isVagueHeadline,
+  MAX_LIVE_TICKER_AGE_MS,
+} from "../../src/scripts/engine/clusterEngine.mjs";
 import { verifyGroundedHebrewOutput } from "../../src/scripts/engine/synthesizeHebrew.mjs";
 import { filterStoriesForView } from "../../src/lib/storyFilters.ts";
 
@@ -198,7 +204,11 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 10 Real-Cont
         for (const t of tokA) if (tokB.has(t)) ov++;
         const dice = tokA.size + tokB.size > 0 ? (2 * ov) / (tokA.size + tokB.size) : 0;
         const sameSubEvent = (a.subEventType || "general_news") === (b.subEventType || "general_news");
-        if (ov >= 4 || ((eitherRoundup || sameSubEvent) && ov >= 3 && dice >= 0.45)) {
+        if (
+          isSameLiveMatch(a, b) ||
+          ov >= 4 ||
+          ((eitherRoundup || sameSubEvent) && ov >= 3 && dice >= 0.45)
+        ) {
           potentialDups.push(`[dice:${dice.toFixed(2)}, ov:${ov}] "${a.headline}" <==> "${b.headline}"`);
         }
       }
@@ -255,8 +265,9 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 10 Real-Cont
         }
       }
 
-      if (s.eventPhase === "live" && refNow - (s.pubDateTimestamp || 0) > 3 * 3600 * 1000) {
-        lifecycleErrors.push(`${s.id} stale live ticker >3h old: "${s.headline}"`);
+      const effectivePhase = s.eventPhase || headPhase;
+      if (effectivePhase === "live" && refNow - (s.pubDateTimestamp || 0) > MAX_LIVE_TICKER_AGE_MS) {
+        lifecycleErrors.push(`${s.id} stale live ticker >2.5h old: "${s.headline}"`);
       }
 
       if (s.eventPhase === "pre_match" && (s.entityKeys || []).length >= 2) {
@@ -324,6 +335,9 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 10 Real-Cont
     const issues = [];
 
     for (const s of stories) {
+      if (s.articleKind !== undefined && !VALID_ARTICLE_KINDS.has(s.articleKind)) {
+        issues.push(`[BAD ARTICLE KIND=${s.articleKind}] ${s.id}: "${s.headline}"`);
+      }
       if (
         !s.imageUrl ||
         (!s.imageUrl.startsWith("https://") &&

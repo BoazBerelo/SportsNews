@@ -31,7 +31,8 @@ import {
   suppressSupersededPreMatchClusters,
 } from "../../src/scripts/engine/clusterEngine.mjs";
 import { verifyGroundedHebrewOutput } from "../../src/scripts/engine/synthesizeHebrew.mjs";
-import { isOffTopicOrPromo } from "../../src/scripts/engine/validators.mjs";
+import { isOffTopicOrPromo, validateStoryContract } from "../../src/scripts/engine/validators.mjs";
+import { shouldBustRawCache } from "../../src/scripts/fetchAndCluster.mjs";
 
 const NOW = Date.UTC(2026, 10, 26, 10, 0, 0);
 
@@ -1276,6 +1277,194 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
         "aftermath"
       ),
       "fan_violence_incident"
+    );
+  });
+
+  it("merges same-match live tickers across evolving minutes/scores and enforces 2.5h expiry + dedupe", () => {
+    const articles = [
+      {
+        id: "art-barca-59",
+        sourceId: "ynet",
+        sourceName: "Ynet ספורט",
+        sourceLang: "he",
+        headline: "דקה 59: דפורטיבו - ברצלונה 4:1",
+        excerpt: "המשחק מתקיים במסגרת המחזור ה-14 בליגה הספרדית.",
+        pubDateTimestamp: NOW - 15 * 60 * 1000,
+        originalUrl: "https://ynet.co.il/sport/barca-59",
+      },
+      {
+        id: "art-barca-60",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        headline: "דקה 60: דפורטיבו - ברצלונה 3:1",
+        excerpt: "התמודדות בליגה הספרדית במסגרת המחזור ה-14.",
+        pubDateTimestamp: NOW - 5 * 60 * 1000,
+        originalUrl: "https://one.co.il/barca-60",
+      },
+    ];
+
+    const { clusters } = runDeterministicClustering(articles);
+    assert.equal(clusters.length, 1);
+    assert.equal(clusters[0].length, 2);
+
+    const capped = applyClusterCapsAndOrigin(clusters[0]);
+    assert.equal(capped.articles[0].headline, "דקה 60: דפורטיבו - ברצלונה 3:1");
+
+    const surviving = suppressSupersededPreMatchClusters(
+      [
+        {
+          id: "cluster-barca-59",
+          headline: "דקה 59: דפורטיבו - ברצלונה 4:1",
+          eventPhase: "live",
+          sport: "football",
+          gender: "men",
+          pubDateTimestamp: NOW - 15 * 60 * 1000,
+          independentSourceCount: 1,
+          entityKeys: ["football:men:deportivo", "football:men:barcelona"],
+          articles: [articles[0]],
+        },
+        {
+          id: "cluster-barca-60",
+          headline: "דקה 60: דפורטיבו - ברצלונה 3:1",
+          eventPhase: "live",
+          sport: "football",
+          gender: "men",
+          pubDateTimestamp: NOW - 5 * 60 * 1000,
+          independentSourceCount: 1,
+          entityKeys: ["football:men:deportivo", "football:men:barcelona"],
+          articles: [articles[1]],
+        },
+        {
+          id: "cluster-arsenal-stale",
+          headline: "דקה 6: ארסנל - מנ. סיטי 0:0",
+          eventPhase: "live",
+          sport: "football",
+          gender: "men",
+          pubDateTimestamp: NOW - 3 * 3600 * 1000,
+          entityKeys: ["football:men:arsenal", "football:men:manchester_city"],
+          articles: [],
+        },
+      ],
+      NOW
+    );
+    assert.deepEqual(surviving.map((s) => s.id), ["cluster-barca-60"]);
+  });
+
+  it("busts raw_articles cache on live tickers or mutated headlines, validates articleKind enum, and flags schedule times as pre_match", () => {
+    assert.equal(
+      shouldBustRawCache(
+        { headline: "דקה 6: ארסנל - מנ. סיטי 0:0", extraction: { eventPhase: "live" } },
+        { headline: "דקה 6: ארסנל - מנ. סיטי 0:0" }
+      ),
+      true
+    );
+    assert.equal(
+      shouldBustRawCache(
+        { headline: "דקה 6: ארסנל - מנ. סיטי 0:0", extraction: { eventPhase: "general" } },
+        { headline: "במשחק ענק: 2:2 בין ארסנל למנ. סיטי" }
+      ),
+      true
+    );
+    assert.equal(
+      shouldBustRawCache(
+        { headline: "ריאל מדריד סיכמה עם בלם חדש", extraction: { eventPhase: "general" } },
+        { headline: "ריאל מדריד סיכמה עם בלם חדש" }
+      ),
+      false
+    );
+
+    const mapped = mapExtractionBatchItems(
+      [
+        {
+          id: "art-typo-kind",
+          sport: "football",
+          category: "uefa-tournaments",
+          articleKind: "iffeature_opinion",
+          eventPhase: "general",
+          subEventType: "general_news",
+        },
+      ],
+      [{ id: "art-typo-kind", headline: "בחינת שופטי ה-VAR" }]
+    );
+    assert.equal(mapped.extractedById.get("art-typo-kind").articleKind, undefined);
+
+    const contractErr = validateStoryContract({
+      id: "cluster-bad-kind",
+      headline: "כותרת תקינה בעברית",
+      summary: "תקציר תקין בעברית מלאה של הכתבה",
+      category: "nba",
+      storyType: "breaking",
+      articleKind: "iffeature_opinion",
+      pubDateTimestamp: NOW,
+      articles: [{ id: "a1" }],
+    });
+    assert.equal(contractErr.valid, false);
+    assert.ok(contractErr.errors.some((e) => e.includes("articleKind")));
+
+    assert.equal(detectEventPhase({ headline: "01:00: ג'ה מוראנט חוזר מול ניו אורלינס" }), "pre_match");
+  });
+
+  it("allows Stage B Judge to merge non-match general_news + transfer_contract pairs while blocking transfer_contract vs match results", () => {
+    const ronaldoGeneral = {
+      id: "art-one-ronaldo",
+      sourceId: "one",
+      sourceName: "ONE",
+      sourceLang: "he",
+      headline: "רונאלדו עומד להתאמן עם בנו לראשונה באל נאסר",
+      pubDateTimestamp: NOW - 30 * 60 * 1000,
+      extracted: {
+        sport: "football",
+        category: "uefa-tournaments",
+        eventPhase: "pre_match",
+        subEventType: "general_news",
+        entityKeys: ["football:men:al_nassr"],
+        people: ["cristiano_ronaldo"],
+        eventFingerprintEn: "cristiano ronaldo set to train with son at al nassr",
+      },
+    };
+    const ronaldoTransferTag = {
+      id: "art-ynet-ronaldo",
+      sourceId: "ynet",
+      sourceName: "Ynet ספורט",
+      sourceLang: "he",
+      headline: "הרגע ההיסטורי מתקרב? כריסטיאנו רונאלדו ובנו יתאמנו יחד באל-נאסר",
+      pubDateTimestamp: NOW - 2 * 3600 * 1000,
+      extracted: {
+        sport: "football",
+        category: "uefa-tournaments",
+        eventPhase: "general",
+        subEventType: "transfer_contract",
+        entityKeys: ["football:men:al_nassr"],
+        people: ["cristiano_ronaldo"],
+        eventFingerprintEn: "cristiano ronaldo and son expected to train together at al nassr",
+      },
+    };
+
+    const { clusters } = runDeterministicClustering([ronaldoGeneral, ronaldoTransferTag]);
+    assert.equal(clusters.length, 1);
+    assert.equal(clusters[0].length, 2);
+
+    assert.equal(
+      canArticlesPotentiallyMerge(
+        {
+          headline: "בונוס של מיליון דולר לאבדיה בעקבות השיא",
+          sport: "basketball",
+          gender: "men",
+          eventPhase: "general",
+          subEventType: "transfer_contract",
+          entityKeys: ["basketball:men:portland_trail_blazers"],
+        },
+        {
+          headline: "פורטלנד ניצחה את בוסטון 110:104",
+          sport: "basketball",
+          gender: "men",
+          eventPhase: "final_result",
+          subEventType: "match_coverage",
+          entityKeys: ["basketball:men:portland_trail_blazers"],
+        }
+      ),
+      false
     );
   });
 });

@@ -230,6 +230,12 @@ export function validateStoryContract(story) {
       errors.push(`missing or invalid string field: ${field}`);
     }
   }
+  if (
+    story.articleKind !== undefined &&
+    !["single_event", "roundup_multi_event", "feature_opinion"].includes(story.articleKind)
+  ) {
+    errors.push(`invalid articleKind enum: ${story.articleKind}`);
+  }
   if (!Array.isArray(story.articles) || story.articles.length === 0) {
     errors.push("story.articles must be a non-empty array");
   }

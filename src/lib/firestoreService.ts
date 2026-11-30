@@ -9,6 +9,7 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { Story } from "@/types/story";
+import { isLiveTickerStory, MAX_LIVE_TICKER_AGE_MS } from "./storyFilters";
 
 const STORIES_COLLECTION = "stories";
 const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
@@ -65,11 +66,13 @@ function filterAndDedupeStories(rawStories: Story[]): Story[] {
     if (!st?.id || st.id.startsWith("story-")) continue;
     if (seenIds.has(st.id)) continue;
 
-    if (
-      typeof st.pubDateTimestamp === "number" &&
-      now - st.pubDateTimestamp > MAX_STORY_AGE_MS
-    ) {
-      continue;
+    if (typeof st.pubDateTimestamp === "number") {
+      if (now - st.pubDateTimestamp > MAX_STORY_AGE_MS) {
+        continue;
+      }
+      if (isLiveTickerStory(st) && now - st.pubDateTimestamp > MAX_LIVE_TICKER_AGE_MS) {
+        continue;
+      }
     }
 
     const primaryUrl = st.articles?.[0]?.originalUrl;

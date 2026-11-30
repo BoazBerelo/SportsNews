@@ -42,6 +42,7 @@ import {
   validateStoryContract,
 } from "./engine/validators.mjs";
 import {
+  VALID_ARTICLE_KINDS,
   detectEventPhase,
   extractEventDeterministic,
   extractArticleEventsWithGemini,
@@ -88,8 +89,8 @@ const firebaseConfig = {
 const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
-const SCHEMA_VERSION = 13;
-const EXTRACTION_VERSION = 10;
+const SCHEMA_VERSION = 14;
+const EXTRACTION_VERSION = 11;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -589,9 +590,10 @@ export function buildStoryObject(rawGroup) {
   const entityKeys = canonicalizeEntityKeys(
     cleanedArticles.flatMap((a) => a.entityKeys || [])
   ).slice(0, 8);
-  const articleKind = cleanedArticles.some((a) => a.articleKind === "roundup_multi_event")
+  const rawKind = cleanedArticles.some((a) => a.articleKind === "roundup_multi_event")
     ? "roundup_multi_event"
     : primary.articleKind || "single_event";
+  const articleKind = VALID_ARTICLE_KINDS.has(rawKind) ? rawKind : "single_event";
 
   const deterministicKey =
     entityKeys[0] || primary.eventFingerprintEn || primary.headline;
@@ -649,6 +651,42 @@ export function buildStoryObject(rawGroup) {
     pubDateTimestamp: latestTs,
     articles: sanitizedArticles,
   };
+}
+
+/**
+ * Determine whether a cached `raw_articles` entry must be busted and re-scraped/re-extracted.
+ * WHY: Live-blog URLs mutate over the course of a match (from `דקה 6: 0:0` to final recap `2:2`),
+ * so reusing cached `eventPhase: "live"` or stale headlines locks expired tickers into Firestore.
+ * @param {object|undefined|null} cached
+ * @param {object} freshArt
+ * @returns {boolean}
+ */
+export function shouldBustRawCache(cached, freshArt) {
+  if (!cached) return true;
+  if (cached.extraction?.eventPhase === "live" || detectEventPhase(cached) === "live") {
+    return true;
+  }
+  if (detectEventPhase(freshArt) === "live") {
+    return true;
+  }
+
+  const cachedHead = String(cached.headline || "").replace(/\s+/g, " ").trim();
+  const freshHead = String(freshArt?.headline || "").replace(/\s+/g, " ").trim();
+  if (!freshHead || !cachedHead || freshHead === cachedHead) {
+    return false;
+  }
+
+  if (/\d{1,3}\s*[:\-]\s*\d{1,3}/.test(freshHead)) {
+    return true;
+  }
+
+  const tokC = new Set(extractNormalizedContentTokens(cachedHead));
+  const tokF = new Set(extractNormalizedContentTokens(freshHead));
+  if (tokC.size === 0 || tokF.size === 0) return true;
+  let overlap = 0;
+  for (const t of tokC) if (tokF.has(t)) overlap++;
+  const dice = (2 * overlap) / (tokC.size + tokF.size);
+  return dice < 0.75;
 }
 
 const ROUNDUP_HEADLINE_RX = /^(?:עדכוני\s+NBA|סיכום\s+(?:הלילה|משחקי)|NBA buzz)/i;
@@ -948,7 +986,8 @@ export async function run() {
         if (
           cached &&
           cached.aiStatus === "done" &&
-          cached.extractionVersion === EXTRACTION_VERSION
+          cached.extractionVersion === EXTRACTION_VERSION &&
+          !shouldBustRawCache(cached, art)
         ) {
           if (cached.isOffTopicOrBetting) {
             art.skipReason = "cached ai off-topic / betting";
