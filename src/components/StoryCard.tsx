@@ -247,27 +247,25 @@ export const StoryCard: React.FC<StoryCardProps> = ({
                 </span>
               </div>
 
-              <h4
-                className="text-xs sm:text-sm font-semibold text-[var(--text-primary)] line-clamp-2"
-                dir={
-                  currentArticle.sourceLang === "en" || currentArticle.sourceLang === "es"
-                    ? "ltr"
-                    : "rtl"
-                }
-              >
-                {currentArticle.headline}
-              </h4>
+              {/* WHY: Keep main Hebrew feed cards strictly in Hebrew (A2); foreign-language articles open in the reader modal. */}
+              {currentArticle.sourceLang === "en" || currentArticle.sourceLang === "es" ? (
+                <p className="text-xs text-[var(--text-secondary)]">
+                  סיקור בינלאומי מאת {currentArticle.sourceName} — לחץ לקריאה ותרגום במודאל
+                </p>
+              ) : (
+                <>
+                  <h4
+                    className="text-xs sm:text-sm font-semibold text-[var(--text-primary)] line-clamp-2"
+                    dir="rtl"
+                  >
+                    {currentArticle.headline}
+                  </h4>
 
-              <p
-                className="mt-1 text-xs text-[var(--text-secondary)] line-clamp-2"
-                dir={
-                  currentArticle.sourceLang === "en" || currentArticle.sourceLang === "es"
-                    ? "ltr"
-                    : "rtl"
-                }
-              >
-                {currentArticle.excerpt}
-              </p>
+                  <p className="mt-1 text-xs text-[var(--text-secondary)] line-clamp-2" dir="rtl">
+                    {currentArticle.excerpt}
+                  </p>
+                </>
+              )}
             </div>
           </div>
         ) : (

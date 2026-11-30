@@ -38,8 +38,13 @@ This document describes the modular news ingestion, deduplication, synthesis, an
 
 ## 2. Running QA Verification
 
-- Full Engine + UI + Live Production Feed QA suite: `npm test`
-- Engine & Golden Test Suite only: `npm run test:engine`
+- Core CI & local QA suite (`engine` + `ui` + `live`): `npm test`
+- Full QA including real-browser Playwright E2E (`npm test && npm run test:e2e`): `npm run test:all`
+- Engine, Multi-Run Stateful Time-Travel Simulator & Chaos Fault-Injection suite: `npm run test:engine`
 - UI & Contract QA only: `npm run test:ui`
-- Real built feed audit (`out/feeds/all.json` — 10 real-content invariants covering routing, badge/category consistency, zero promos, unique IDs + 1-per-publisher cap, zero duplicate cards, intra-cluster coherence, lifecycle freshness, grounding, universal script purity, and Depth Bar/media): `npm run test:live`
+- Real-Browser Playwright E2E suite (Mobile `390×844`, Desktop `1280×800`, Clock Time-Travel `page.clock`): `npm run test:e2e`
+- Real built feed audit (`out/feeds/all.json` or `FEED_AUDIT_PATH` in cron — 11 real-content invariants covering routing, badge/category consistency, zero promos, unique IDs + 1-per-publisher cap, zero duplicate cards, intra-cluster coherence, lifecycle freshness, grounding, universal script & glued-digit purity, Depth Bar/media, and live wall-clock recency): `npm run test:live`
+- GitHub Actions Automation:
+  - `.github/workflows/ci.yml` runs `tsc`, `test:engine`, `build`, `test:ui`, and `test:e2e` on every push/PR to `main`.
+  - `.github/workflows/refresh-cron.yml` triggers at off-peak minutes (`7,27,47 * * * *`) and enforces `FEED_AUDIT_PATH=public/feeds/all.json ENFORCE_LIVE_FRESHNESS=1 npm run test:live` right after syncing.
 - Live pipeline execution: `node src/scripts/fetchAndCluster.mjs`

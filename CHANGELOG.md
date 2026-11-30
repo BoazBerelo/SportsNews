@@ -2,6 +2,15 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.4] - 2026-11-30 (`feat/comprehensive-5-layer-qa-and-e2e`)
+
+### Added & Fixed
+- **Hebrew-Only Feed Cards & Startup Race Fix (`src/components/StoryCard.tsx`, `src/app/page.tsx`)**: Suppressed raw untranslated English/foreign headline and excerpt blocks inside multi-source feed cards (`sourceLang === "en" | "es"`), replacing them with a concise Hebrew summary link while preserving full source articles inside `StoryDetailModal`; also fixed the startup race caught by Playwright E2E where an early empty/offline Firestore snapshot could cancel valid `/feeds/all.json` CDN hydration (`receivedNonEmptyRealtimeSync` + `cdnResolved`).
+- **Glued Digit+Hebrew Guard & Syndication Honesty (`src/scripts/engine/validators.mjs`, `src/scripts/engine/clusterEngine.mjs`)**: Added `GLUED_DIGIT_HEBREW_REGEX` (`\d[\u0590-\u05ff]{2,}`) to `validateHebrewText()` + `sanitizeHebrewText()` (fixing missing-space typos like `"500ערי"` -> `"500 ערי"`), and added `getCanonicalEditorialOrigin()` in `applyClusterCapsAndOrigin()` so wire-syndicated duplicates (e.g., `author: "מערכת ONE"` on Ynet alongside `ONE`) do not double-count `independentSourceCount`.
+- **Layer 1 — Real-Browser Playwright E2E Suite (`tests/e2e/app.e2e.test.mjs`, `package.json`)**: Added `npm run test:e2e` driving Chromium/Chrome over the real built Next.js app across Mobile (`390×844`) and Desktop (`1280×800`), asserting anchored bottom Onboarding geometry, zero horizontal overflow, zero raw English card prose, image load & `object-top` framing, category/deep/saved/theme/modal flows, and Playwright browser clock time-travel (`T0 -> +4h -> +73h`).
+- **Layer 2 & 3 — Multi-Run Time-Travel Simulator & Chaos Suite (`tests/engine/lifecycleSimulator.test.mjs`, `tests/engine/chaos.test.mjs`)**: Added 5-tick stateful pipeline simulation (`pre_match -> live URL mutation -> minute 59/60 merge -> final result supersession -> total RSS outage -> expired ticker cleanup`) and `fetch`-mocked chaos tests (`HTTP 503/404`, broken JSON, partial out-of-order `extract` batches, ghost-club & typo self-healing).
+- **Layer 4 — Post-Cron Live Quality Gate & Full CI (`tests/live/feedAudit.test.mjs`, `.github/workflows/ci.yml`, `.github/workflows/refresh-cron.yml`)**: Upgraded `test:live` to **11 invariants** (supporting `FEED_AUDIT_PATH` and `ENFORCE_LIVE_FRESHNESS=1` post-cron real-clock verification) and added automated CI running TypeScript, Engine/Simulator/Chaos, Build, UI, and Playwright E2E on every push and PR.
+
 ## [0.5.3] - 2026-11-30 (`fix/live-ticker-staleness-and-dedupe`)
 
 ### Fixed

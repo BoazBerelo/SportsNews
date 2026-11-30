@@ -527,6 +527,21 @@ Pairs: ${JSON.stringify(promptPairs)}`;
 }
 
 /**
+ * Resolve canonical editorial origin of an article so wire syndication
+ * (e.g., Ynet publishing `author: "מערכת ONE"` alongside `ONE`) does not inflate consensus.
+ * WHY: Prevents syndicated identical agency articles from being counted as 2 independent sources.
+ * @param {object} article
+ * @returns {string}
+ */
+export function getCanonicalEditorialOrigin(article) {
+  if (!article) return "unknown";
+  if (article.sourceId !== "one" && /מערכת\s+ONE/i.test(String(article.author || ""))) {
+    return "one";
+  }
+  return article.sourceId || "unknown";
+}
+
+/**
  * Cap cluster size cleanly (max 8 sources, strictly 1 article per publisher to prevent duplicate
  * same-outlet pills in one card), prune obsolete live/pre-match articles once a final result exists (A1),
  * prioritize clear final-result Hebrew headlines over vague clickbait or stale previews,
@@ -596,7 +611,7 @@ export function applyClusterCapsAndOrigin(
     out.push(art);
   }
 
-  const independentSourceCount = new Set(out.map((a) => a.sourceId)).size;
+  const independentSourceCount = new Set(out.map(getCanonicalEditorialOrigin)).size;
   return { articles: out, originSourceName, independentSourceCount };
 }
 

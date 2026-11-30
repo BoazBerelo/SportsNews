@@ -10,7 +10,9 @@
     "test:engine": "node --test tests/engine/*.test.mjs",
     "test:ui": "node --test tests/ui/*.test.mjs",
     "test:live": "node --test tests/live/*.test.mjs",
-    "test": "npm run test:engine && npm run test:ui && npm run test:live"
+    "test:e2e": "node --test tests/e2e/*.test.mjs",
+    "test": "npm run test:engine && npm run test:ui && npm run test:live",
+    "test:all": "npm test && npm run test:e2e"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
@@ -30,6 +32,7 @@
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "autoprefixer": "^10.4.20",
+    "playwright": "^1.65.1",
     "postcss": "^8.5.2",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3"
