@@ -1,5 +1,5 @@
 /**
- * @fileoverview 10-Invariant Live Production Content QA Gate (`tests/live/feedAudit.test.mjs`).
+ * @fileoverview 11-Invariant Live Production Content QA Gate (`tests/live/feedAudit.test.mjs`).
  * Audits the REAL built CDN feed (`out/feeds/all.json`) and built static HTML (`out/index.html`)
  * — zero mocks — covering every category, badge, clustering, grounding, lifecycle, and editorial
  * defect possible in production before anything reaches `main` or Firebase Hosting:
@@ -9,10 +9,11 @@
  *   4. Strictly unique `story.id` and strictly <= 1 article per publisher per story card.
  *   5. Zero unmerged duplicate cards on the homepage (normalized headline Dice >= 0.45 & overlap >= 3).
  *   6. Intra-cluster content coherence (`canArticlesPotentiallyMerge` across every nested article pair).
- *   7. Lifecycle consistency (zero live/preview headlines on finished matches, zero >3h live tickers, zero superseded previews).
+ *   7. Lifecycle consistency (zero live/preview headlines on finished matches, zero >2.5h live tickers, zero superseded previews).
  *   8. Full factual grounding across every headline, summary, AND every TL;DR bullet (`verifyGroundedHebrewOutput`).
- *   9. Strict Hebrew script purity (zero CJK, Arabic, Cyrillic, or glued Latin) & zero English-only copy.
- *  10. Editorial, image, depth bar (no roundups/match recaps in `כתבות עומק`), and built UI checks.
+ *   9. Strict Hebrew script purity (zero CJK, Arabic, Cyrillic, glued Latin, or glued digits like "500ערי") & zero English-only copy.
+ *  10. Editorial, image, depth bar (no roundups/match recaps in `כתבות עומק`), valid `articleKind` enum, and built UI checks.
+ *  11. Core sports category representation (`uefa-tournaments`, `israeli-football`, `nba`) and post-cron freshness gate (`ENFORCE_LIVE_FRESHNESS=1`).
  */
 
 import { describe, it } from "node:test";

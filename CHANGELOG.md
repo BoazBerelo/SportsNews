@@ -2,6 +2,11 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.5] - 2026-11-30 (`fix/ci-node24-and-clean-checkout`)
+
+### Fixed
+- **GitHub Actions Node 24 LTS & Clean-Checkout Guard (`.github/workflows/ci.yml`, `.github/workflows/refresh-cron.yml`, `tests/ui/ui.test.mjs`)**: Upgraded both GitHub Actions workflows from Node 20 to Node 24 LTS so `node --test` natively executes `.ts` imports (`ERR_UNKNOWN_FILE_EXTENSION` fix), and guarded the `out/feeds/all.json` disk check with `!process.env.CI` (keeping local/pre-deploy checks strict while allowing clean CI checkouts where `/public/feeds/*.json` is gitignored).
+
 ## [0.5.4] - 2026-11-30 (`feat/comprehensive-5-layer-qa-and-e2e`)
 
 ### Added & Fixed
