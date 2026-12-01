@@ -693,21 +693,6 @@ export function shouldBustRawCache(cached, freshArt) {
 }
 
 const ROUNDUP_HEADLINE_RX = /^(?:עדכוני\s+NBA|סיכום\s+(?:הלילה|משחקי)|NBA buzz)/i;
-const HEADLINE_SCORELINE_RX = /(?<!\d)(\d{1,3}):(\d{1,3})(?!\d)/g;
-
-function extractNormalizedScorelines(text = "") {
-  const out = new Set();
-  const str = String(text || "");
-  HEADLINE_SCORELINE_RX.lastIndex = 0;
-  let m;
-  while ((m = HEADLINE_SCORELINE_RX.exec(str)) !== null) {
-    const a = Number(m[1]);
-    const b = Number(m[2]);
-    // Ignore reversed order variations by sorting numeric pair canonically
-    out.add(a <= b ? `${a}:${b}` : `${b}:${a}`);
-  }
-  return out;
-}
 
 function outranksStory(a, b, idxA, idxB) {
   const indepA = a?.independentSourceCount || a?.articles?.length || 1;
@@ -853,14 +838,10 @@ export function deduplicateFinalStories(stories) {
 
       const sameCat = stA.category === stB.category;
       const sameSub = (stA.subEventType || "general_news") === (stB.subEventType || "general_news");
-      const scoresA = extractNormalizedScorelines(stA.headline);
-      const scoresB = extractNormalizedScorelines(stB.headline);
-      let sharesScore = false;
-      for (const sc of scoresA) if (scoresB.has(sc)) sharesScore = true;
 
       const isSameCatDup =
         sameCat && ((sameSub && (overlap >= 4 || (overlap >= 3 && dice >= 0.55))) || (overlap >= 4 && dice >= 0.75));
-      const isCrossCatDup = !sameCat && overlap >= 4 && dice >= 0.7 && (sharesScore || dice >= 0.88);
+      const isCrossCatDup = !sameCat && overlap >= 4 && dice >= 0.65;
       if (!isSameCatDup && !isCrossCatDup) continue;
 
       const aWins = outranksStory(stA, stB, working[i].idx, working[j].idx);

@@ -399,6 +399,32 @@ describe("Story Schema Contract & buildStoryObject", () => {
     assert.equal(dedupedSingles[0].articles.length, 2);
     assert.equal(dedupedSingles[0].independentSourceCount, 2);
 
+    const crossCatDup = deduplicateFinalStories([
+      {
+        id: "cluster-cross-1",
+        category: "israeli-basketball",
+        articleKind: "single_event",
+        subEventType: "match_coverage",
+        independentSourceCount: 2,
+        wordCount: 300,
+        pubDateTimestamp: nowTs,
+        headline: "מאמן הנבחרת הודה אחרי ההפסד הכואב: לא עמדנו בקצב",
+        articles: [{ id: "a1", sourceId: "ynet" }, { id: "a2", sourceId: "one" }],
+      },
+      {
+        id: "cluster-cross-2",
+        category: "global-stories",
+        articleKind: "single_event",
+        subEventType: "match_coverage",
+        independentSourceCount: 1,
+        wordCount: 250,
+        pubDateTimestamp: nowTs - 60000,
+        headline: "מאמן הנבחרת הודה אחרי ההפסד הכואב מול לטביה",
+        articles: [{ id: "a3", sourceId: "walla" }],
+      },
+    ]);
+    assert.deepEqual(crossCatDup.map((s) => s.id), ["cluster-cross-1"]);
+
     const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
     const missingCheck = validateStoryContract(missingFields);
     assert.equal(missingCheck.valid, false);
