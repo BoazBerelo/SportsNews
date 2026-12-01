@@ -20,6 +20,7 @@ import {
   stripLiveNoiseForMatchKey,
   detectEventPhase,
   detectSubEventType,
+  hasBasketballScoreline,
   normalizeStoryCategory,
   validateAndNormalizeCompetitionBadge,
 } from "../../src/scripts/engine/extractEvent.mjs";
@@ -1472,5 +1473,84 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
       ),
       false
     );
+  });
+
+  it("detects basketball scorelines, prevents basketball->football misrouting, and merges drifted NT entity slugs (run 46535631883 regression)", () => {
+    // 1. Structural basketball scoreline detection (excluding clock times, football scores, and financial ranges)
+    assert.equal(hasBasketballScoreline("חזרה לסורה: ישראל הפסידה 84:73 ללטביה"), true);
+    assert.equal(hasBasketballScoreline("אחרי 3 הארכות: 126:130 לצרפת על שבדיה"), true);
+    assert.equal(hasBasketballScoreline("21:30: מכבי תל אביב מול הפועל באר שבע"), false);
+    assert.equal(hasBasketballScoreline("23:55: ריאל מדריד נגד ברצלונה"), false);
+    assert.equal(hasBasketballScoreline("מ.ס. אשדוד חזרה לפסגה, בני יהודה חילצה 3:3 בעפולה"), false);
+    assert.equal(hasBasketballScoreline("דרישת השחרור עומדת על 50-60 מיליון אירו"), false);
+
+    // 2. Deterministic extractor & normalizeStoryCategory never strand basketball in football categories
+    const ilBasketball = extractEventDeterministic({
+      headline: "חזרה לסורה: ישראל הפסידה 84:73 ללטביה",
+      excerpt: "נבחרת ישראל נכנעה במשחק הכדור בלטביה.",
+      feedHint: "general",
+    });
+    assert.equal(ilBasketball.sport, "basketball");
+    assert.equal(ilBasketball.category, "israeli-basketball");
+
+    const globalBasketball = extractEventDeterministic({
+      headline: "אחרי 3 הארכות: 126:130 לצרפת על שבדיה",
+      excerpt: "מותחן ענק במוקדמות.",
+      feedHint: "general",
+    });
+    assert.equal(globalBasketball.sport, "basketball");
+    assert.equal(globalBasketball.category, "global-stories");
+
+    assert.equal(normalizeStoryCategory("basketball", "israeli-football", "נבחרת ישראל"), "israeli-basketball");
+    assert.equal(normalizeStoryCategory("basketball", "uefa-tournaments", "ספורט עולמי"), "global-stories");
+    assert.equal(normalizeStoryCategory("football", "israeli-football", "גביע העולם"), "uefa-tournaments");
+    assert.equal(normalizeStoryCategory("football", "israeli-football", "פרמייר ליג"), "uefa-tournaments");
+
+    // 3. Entity-slug drift across Gemini batches still canonicalizes and merges verbatim duplicate cards
+    assert.deepEqual(
+      canonicalizeEntityKeys(["basketball:men:israel_national_team", "basketball:men:latvia_nt"]),
+      ["basketball:men:israel", "basketball:men:latvia"]
+    );
+
+    const dupBasketballArticles = [
+      {
+        id: "art-ynet-il-latvia",
+        sourceId: "ynet",
+        sourceName: "Ynet ספורט",
+        sourceLang: "he",
+        headline: "ממשיכה לאכזב: ישראל הפסידה 84:73 ללטביה",
+        pubDateTimestamp: NOW - 20 * 60 * 1000,
+        extracted: {
+          sport: "basketball",
+          category: "israeli-basketball",
+          competitionBadge: "נבחרת ישראל",
+          eventPhase: "final_result",
+          subEventType: "match_coverage",
+          entityKeys: ["basketball:men:israel_national_team", "basketball:men:latvia_national_team"],
+          eventFingerprintEn: "israel loses 84-73 to latvia",
+        },
+      },
+      {
+        id: "art-one-il-latvia",
+        sourceId: "one",
+        sourceName: "ONE",
+        sourceLang: "he",
+        headline: "ממשיכה לאכזב: ישראל הפסידה 84:73 ללטביה",
+        pubDateTimestamp: NOW - 15 * 60 * 1000,
+        extracted: {
+          sport: "basketball",
+          category: "israeli-basketball",
+          competitionBadge: "ספורט עולמי",
+          eventPhase: "final_result",
+          subEventType: "match_coverage",
+          entityKeys: ["basketball:men:israel", "basketball:men:latvia"],
+          eventFingerprintEn: "israel national team beaten 84-73 by latvia",
+        },
+      },
+    ];
+
+    const { clusters } = runDeterministicClustering(dupBasketballArticles);
+    assert.equal(clusters.length, 1);
+    assert.equal(clusters[0].length, 2);
   });
 });

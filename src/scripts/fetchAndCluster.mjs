@@ -50,6 +50,7 @@ import {
   normalizeStoryCategory,
   validateAndNormalizeCompetitionBadge,
   extractNormalizedContentTokens,
+  hasBasketballScoreline,
 } from "./engine/extractEvent.mjs";
 import { DEFAULT_GEMINI_MODELS, SYNTHESIS_GEMINI_MODELS } from "./engine/geminiClient.mjs";
 import {
@@ -60,6 +61,8 @@ import {
   applyClusterCapsAndOrigin,
   shouldRefreshSynthesis,
   suppressSupersededPreMatchClusters,
+  canArticlesPotentiallyMerge,
+  isVagueHeadline,
 } from "./engine/clusterEngine.mjs";
 import { applyDiversityCap } from "./engine/rankingEngine.mjs";
 import { synthesizeClustersWithGemini } from "./engine/synthesizeHebrew.mjs";
@@ -90,7 +93,7 @@ const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
 const SCHEMA_VERSION = 14;
-const EXTRACTION_VERSION = 11;
+const EXTRACTION_VERSION = 12;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -691,9 +694,66 @@ export function shouldBustRawCache(cached, freshArt) {
 
 const ROUNDUP_HEADLINE_RX = /^(?:עדכוני\s+NBA|סיכום\s+(?:הלילה|משחקי)|NBA buzz)/i;
 
+function outranksStory(a, b, idxA, idxB) {
+  const indepA = a?.independentSourceCount || a?.articles?.length || 1;
+  const indepB = b?.independentSourceCount || b?.articles?.length || 1;
+  if (indepA !== indepB) return indepA > indepB;
+
+  const wordsA = a?.wordCount || 0;
+  const wordsB = b?.wordCount || 0;
+  if (wordsA !== wordsB) return wordsA > wordsB;
+
+  const vagueA = isVagueHeadline(a?.headline || "");
+  const vagueB = isVagueHeadline(b?.headline || "");
+  if (vagueA !== vagueB) return !vagueA;
+
+  const tsA = a?.pubDateTimestamp || 0;
+  const tsB = b?.pubDateTimestamp || 0;
+  if (tsA !== tsB) return tsA > tsB;
+
+  return idxA < idxB;
+}
+
+function inferSportFromCategory(category = "") {
+  if (["nba", "euroleague", "israeli-basketball"].includes(category)) return "basketball";
+  if (["tottenham", "israeli-football", "uefa-tournaments"].includes(category)) return "football";
+  return "other";
+}
+
+function applyArticleRoutingGuards(art) {
+  if (!art) return;
+  const isIntl = Boolean(art.isInternational ?? (art.sourceLang && art.sourceLang !== "he"));
+  if (
+    isIntl &&
+    art.category === "israeli-football" &&
+    !/israel|ישראל/i.test(`${art.headline || ""} ${art.excerpt || ""}`)
+  ) {
+    art.category = "uefa-tournaments";
+  }
+  art.category = normalizeStoryCategory(art.sport, art.category, art.competitionBadge);
+  art.categoryLabel = CATEGORY_LABELS[art.category] || art.categoryLabel;
+}
+
+function hydrateArticlesForMerge(story) {
+  const baseSport = inferSportFromCategory(story?.category);
+  return (story?.articles || []).map((art) => ({
+    ...art,
+    category: art.category || story.category,
+    competitionBadge: art.competitionBadge || story.competitionBadge,
+    articleKind: art.articleKind || story.articleKind,
+    storyType: art.storyType || story.storyType,
+    entityKeys: art.entityKeys || story.entityKeys || [],
+    sport: art.sport || baseSport,
+    gender: art.gender || "men",
+    eventPhase: art.eventPhase || story.eventPhase || "general",
+    subEventType: art.subEventType || story.subEventType || "general_news",
+  }));
+}
+
 /**
  * Suppress `roundup_multi_event` stories (e.g., "NBA buzz: Wizards fire Keefe") when a dedicated
- * `single_event` story already covers the same topic in the same category, preventing duplicate cards.
+ * `single_event` story already covers the same topic in the same category, AND deduplicate
+ * near-identical multi-event roundup cards within the same category (e.g., Ashdod/Bnei Yehuda recaps).
  * @param {object[]} stories
  * @returns {object[]}
  */
@@ -703,7 +763,7 @@ export function suppressRoundupDuplicateStories(stories) {
     s?.articleKind === "roundup_multi_event" || ROUNDUP_HEADLINE_RX.test(s?.headline || "");
   const singles = stories.filter((s) => !isRoundupStory(s));
 
-  return stories.filter((st) => {
+  const nonShadowed = stories.filter((st) => {
     if (!isRoundupStory(st)) return true;
     const tokR = new Set(extractNormalizedContentTokens(st.headline || ""));
     if (tokR.size < 3) return true;
@@ -720,6 +780,92 @@ export function suppressRoundupDuplicateStories(stories) {
     });
     return !shadowed;
   });
+
+  // Deduplicate surviving same-category roundups covering the same matchday headlines
+  return nonShadowed.filter((st, idx) => {
+    if (!isRoundupStory(st)) return true;
+    const tokA = new Set(extractNormalizedContentTokens(st.headline || ""));
+    if (tokA.size < 3) return true;
+
+    return !nonShadowed.some((other, otherIdx) => {
+      if (otherIdx === idx || !isRoundupStory(other)) return false;
+      if (other.category !== st.category) return false;
+      const tokB = new Set(extractNormalizedContentTokens(other.headline || ""));
+      let overlap = 0;
+      for (const t of tokA) {
+        if (tokB.has(t)) overlap++;
+      }
+      const dice = tokA.size + tokB.size > 0 ? (2 * overlap) / (tokA.size + tokB.size) : 0;
+      const isDup = overlap >= 4 || (overlap >= 3 && dice >= 0.45);
+      return isDup && outranksStory(other, st, otherIdx, idx);
+    });
+  });
+}
+
+/**
+ * Post-clustering safety net that merges or deduplicates surviving non-roundup story cards
+ * depicting the exact same event (catching cross-batch entity-slug drift or identical headlines
+ * that escaped pairwise verification, as well as cross-category scoreline duplicates).
+ * WHY: Guarantees zero duplicate headline cards reach Firestore, CDN feeds, or Live QA.
+ * @param {object[]} stories
+ * @returns {object[]}
+ */
+export function deduplicateFinalStories(stories) {
+  if (!Array.isArray(stories) || stories.length <= 1) return Array.isArray(stories) ? stories : [];
+
+  const isRoundupStory = (s) =>
+    s?.articleKind === "roundup_multi_event" || ROUNDUP_HEADLINE_RX.test(s?.headline || "");
+  const working = stories.map((st, idx) => ({ st, idx, removed: false }));
+
+  for (let i = 0; i < working.length; i++) {
+    if (working[i].removed || isRoundupStory(working[i].st)) continue;
+    for (let j = i + 1; j < working.length; j++) {
+      if (working[j].removed || isRoundupStory(working[j].st)) continue;
+
+      const stA = working[i].st;
+      const stB = working[j].st;
+      const numsA = new Set(String(stA.headline || "").match(/\d+/g) || []);
+      const numsB = new Set(String(stB.headline || "").match(/\d+/g) || []);
+      let sharedNums = 0;
+      for (const n of numsA) if (numsB.has(n)) sharedNums++;
+      if (numsA.size > 0 && numsB.size > 0 && sharedNums === 0) continue;
+
+      const tokA = new Set(extractNormalizedContentTokens(stA.headline || ""));
+      const tokB = new Set(extractNormalizedContentTokens(stB.headline || ""));
+      let overlap = 0;
+      for (const t of tokA) if (tokB.has(t)) overlap++;
+      const dice = tokA.size + tokB.size > 0 ? (2 * overlap) / (tokA.size + tokB.size) : 0;
+
+      const sameCat = stA.category === stB.category;
+      const sameSub = (stA.subEventType || "general_news") === (stB.subEventType || "general_news");
+
+      const isSameCatDup =
+        sameCat && ((sameSub && (overlap >= 4 || (overlap >= 3 && dice >= 0.55))) || (overlap >= 4 && dice >= 0.75));
+      const isCrossCatDup = !sameCat && overlap >= 4 && dice >= 0.65;
+      if (!isSameCatDup && !isCrossCatDup) continue;
+
+      const aWins = outranksStory(stA, stB, working[i].idx, working[j].idx);
+      const winnerSlot = aWins ? working[i] : working[j];
+      const loserSlot = aWins ? working[j] : working[i];
+      const winArts = hydrateArticlesForMerge(winnerSlot.st);
+      const loseArts = hydrateArticlesForMerge(loserSlot.st);
+
+      if (
+        winArts.length > 0 &&
+        loseArts.length > 0 &&
+        canArticlesPotentiallyMerge(winArts[0], loseArts[0])
+      ) {
+        winnerSlot.st = buildStoryObject([...winArts, ...loseArts]);
+      }
+      loserSlot.removed = true;
+      if (!aWins && winnerSlot === working[j]) {
+        // i was removed; break inner loop so i no longer absorbs further stories
+        break;
+      }
+    }
+  }
+
+  return working.filter((w) => !w.removed).map((w) => w.st);
 }
 
 function withTimeout(promise, ms, label) {
@@ -1012,6 +1158,7 @@ export async function run() {
               publishedAt: formatIsraelTime(resolvedTs),
               ...cached.extraction,
             });
+            applyArticleRoutingGuards(art);
             art.eventPhase = art.eventPhase || detectEventPhase(art);
             art.storyType = determineStoryType(
               art.headline,
@@ -1138,7 +1285,7 @@ export async function run() {
 
     const meta = getSourceMeta(cached.sourceId);
     seenUrls.add(canonUrl);
-    cachedReadyArticles.push({
+    const cachedArt = {
       id: `art-${cached.sourceId}-${urlHash}`,
       urlHash,
       sourceId: cached.sourceId,
@@ -1158,7 +1305,9 @@ export async function run() {
       publishedAt: formatIsraelTime(resolvedTs),
       storyType,
       ...cached.extraction,
-    });
+    };
+    applyArticleRoutingGuards(cachedArt);
+    cachedReadyArticles.push(cachedArt);
   }
 
   // 4. Context-based AI Event Extraction (`Extract`) on new/pending articles ONLY
@@ -1203,15 +1352,18 @@ export async function run() {
         art.subEventType = aiExt.subEventType;
       }
       if (aiExt.sport) art.sport = aiExt.sport;
+      if (hasBasketballScoreline(art.headline) && art.feedHint !== "football" && art.feedHint !== "tottenham") {
+        art.sport = "basketball";
+      }
       if (aiExt.gender) art.gender = aiExt.gender;
+      if (aiExt.category) art.category = aiExt.category;
       const candidateBadge = isDetTournamentBadge ? detBadge : (aiExt.competitionBadge || art.competitionBadge);
       art.competitionBadge = validateAndNormalizeCompetitionBadge(
         candidateBadge,
         `${art.headline || ""} ${art.excerpt || ""}`,
         art.category
       );
-      art.category = normalizeStoryCategory(art.sport, art.category, art.competitionBadge);
-      art.categoryLabel = CATEGORY_LABELS[art.category] || art.categoryLabel;
+      applyArticleRoutingGuards(art);
       art.storyType = determineStoryType(
         art.headline,
         art.contentParagraphs,
@@ -1300,10 +1452,12 @@ export async function run() {
   }
 
   const clusters = clusterExtractedArticles(validArticles, verifiedPairs);
-  const builtStories = suppressRoundupDuplicateStories(
-    suppressSupersededPreMatchClusters(
-      clusters.map((cl) => buildStoryObject(cl)),
-      now
+  const builtStories = deduplicateFinalStories(
+    suppressRoundupDuplicateStories(
+      suppressSupersededPreMatchClusters(
+        clusters.map((cl) => buildStoryObject(cl)),
+        now
+      )
     )
   );
 

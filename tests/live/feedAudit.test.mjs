@@ -26,6 +26,7 @@ import {
   detectEventPhase,
   detectExplicitCompetitionBadge,
   extractNormalizedContentTokens,
+  hasBasketballScoreline,
   VALID_ARTICLE_KINDS,
 } from "../../src/scripts/engine/extractEvent.mjs";
 import {
@@ -122,12 +123,26 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 11 Real-Cont
       ) {
         mismatches.push(`[WRONG PL BADGE OVER ${explicitBadge}] ${s.id}: "${s.headline}"`);
       }
-      if (
-        s.category === "nba" &&
-        /ליגת האלופות|champions league|כדורגל/i.test(txt) &&
-        !/\bnba\b/i.test(txt)
-      ) {
-        mismatches.push(`[FOOTBALL TAGGED AS NBA] ${s.id}: "${s.headline}"`);
+      if (s.category === "nba") {
+        const fullNbaEvidence = `${txt} ${s.originSourceName || ""} ${(s.articles || [])
+          .map(
+            (a) =>
+              `${a.sourceName || ""} ${a.originalUrl || ""} ${(a.contentParagraphs || [])
+                .slice(0, 3)
+                .join(" ")}`
+          )
+          .join(" ")}`;
+        const hasNbaSignal =
+          /\bnba\b|\/nba\//i.test(fullNbaEvidence) ||
+          (s.entityKeys || []).some((k) => k.startsWith("basketball:"));
+        const hasFootballEntity = (s.entityKeys || []).some((k) => k.startsWith("football:"));
+        if (
+          hasFootballEntity ||
+          /ליגת האלופות|champions league|\bucl\b/i.test(txt) ||
+          (/כדורגל/i.test(txt) && !hasNbaSignal)
+        ) {
+          mismatches.push(`[FOOTBALL TAGGED AS NBA] ${s.id}: "${s.headline}"`);
+        }
       }
       if (s.category === "israeli-basketball" && ["יורוליג", "יורוקאפ"].includes(s.competitionBadge)) {
         mismatches.push(`[EUROLEAGUE UNDER ISRAELI-BBALL] ${s.id}: "${s.headline}"`);
@@ -138,8 +153,29 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 11 Real-Cont
       ) {
         mismatches.push(`[ISRAELI FOOTBALL UNDER WORLD FOOTBALL] ${s.id}: "${s.headline}" (${s.competitionBadge})`);
       }
+      if (
+        s.category === "israeli-football" &&
+        [
+          "גביע העולם",
+          "פרמייר ליג",
+          "לה ליגה",
+          "סרייה A",
+          "בונדסליגה",
+          "צ'מפיונשיפ",
+          "הגביע האנגלי",
+        ].includes(s.competitionBadge) &&
+        !/ישראל|israel/i.test(txt)
+      ) {
+        mismatches.push(`[FOREIGN FOOTBALL UNDER ISRAELI-FOOTBALL] ${s.id}: "${s.headline}" (${s.competitionBadge})`);
+      }
       if (s.category === "global-stories" && s.competitionBadge === "NBA") {
         mismatches.push(`[NBA BADGE UNDER GLOBAL STORIES] ${s.id}: "${s.headline}"`);
+      }
+      if (
+        ["israeli-football", "uefa-tournaments", "tottenham"].includes(s.category) &&
+        hasBasketballScoreline(s.headline)
+      ) {
+        mismatches.push(`[BASKETBALL SCORELINE IN FOOTBALL (${s.category})] ${s.id}: "${s.headline}"`);
       }
     }
 
@@ -194,18 +230,27 @@ describe("Live Production Feed Quality Gate (out/feeds/all.json — 11 Real-Cont
       for (let j = i + 1; j < stories.length; j++) {
         const a = stories[i];
         const b = stories[j];
-        if (a.category !== b.category) continue;
+        const tokA = new Set(extractNormalizedContentTokens(a.headline));
+        const tokB = new Set(extractNormalizedContentTokens(b.headline));
+        let ov = 0;
+        for (const t of tokA) if (tokB.has(t)) ov++;
+        const dice = tokA.size + tokB.size > 0 ? (2 * ov) / (tokA.size + tokB.size) : 0;
+
+        if (a.category !== b.category) {
+          if (ov >= 4 && dice >= 0.65) {
+            potentialDups.push(
+              `[cross-cat ${a.category}<=>${b.category} dice:${dice.toFixed(2)}, ov:${ov}] "${a.headline}" <==> "${b.headline}"`
+            );
+          }
+          continue;
+        }
+
         const roundupRx = /^(?:עדכוני\s+NBA|סיכום\s+(?:הלילה|משחקי)|NBA buzz)/i;
         const eitherRoundup =
           a.articleKind === "roundup_multi_event" ||
           b.articleKind === "roundup_multi_event" ||
           roundupRx.test(a.headline) ||
           roundupRx.test(b.headline);
-        const tokA = new Set(extractNormalizedContentTokens(a.headline));
-        const tokB = new Set(extractNormalizedContentTokens(b.headline));
-        let ov = 0;
-        for (const t of tokA) if (tokB.has(t)) ov++;
-        const dice = tokA.size + tokB.size > 0 ? (2 * ov) / (tokA.size + tokB.size) : 0;
         const sameSubEvent = (a.subEventType || "general_news") === (b.subEventType || "general_news");
         if (
           isSameLiveMatch(a, b) ||

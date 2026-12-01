@@ -180,13 +180,18 @@ export function canArticlesPotentiallyMerge(a, b) {
   }
 
   // WHY: When both articles have extracted clubs or people, zero overlap proves they cover
-  // distinct teams/actors (blocks same-night NBA Cup cross-game collisions like Lakers vs Blazers).
-  const entA = new Set(a.entityKeys || []);
-  const entB = new Set(b.entityKeys || []);
+  // distinct teams/actors (blocks same-night NBA Cup cross-game collisions like Lakers vs Blazers),
+  // unless normalized headlines exhibit strong lexical overlap across drifted entity slugs.
+  const entA = new Set(canonicalizeEntityKeys(a.entityKeys || [], getPersonIds(a)));
+  const entB = new Set(canonicalizeEntityKeys(b.entityKeys || [], getPersonIds(b)));
   const peopleA = new Set(getPersonIds(a));
   const peopleB = new Set(getPersonIds(b));
   if ((entA.size > 0 || peopleA.size > 0) && (entB.size > 0 || peopleB.size > 0)) {
-    if (countSetOverlap(entA, entB) === 0 && countSetOverlap(peopleA, peopleB) === 0) {
+    if (
+      countSetOverlap(entA, entB) === 0 &&
+      countSetOverlap(peopleA, peopleB) === 0 &&
+      !hasStrongHeadlineOverlap(a, b, { minOverlap: 3, minDice: 0.65, highDiceThreshold: 0.85 })
+    ) {
       return false;
     }
   }
@@ -218,6 +223,38 @@ function getPersonIds(article) {
     : Array.isArray(article?.playerIds)
     ? article.playerIds
     : [];
+}
+
+/**
+ * Check whether two article/story headlines share high normalized content-token overlap
+ * without conflicting explicit numbers (e.g. different matchday/game numbers "1" vs "2").
+ * WHY: Prevents entity-slug drift from hard-blocking identical headlines and fast-tracks
+ * verbatim syndications past Judge shortlist caps, without collapsing distinct numbered items.
+ * @param {object} a
+ * @param {object} b
+ * @param {{ minOverlap?: number, minDice?: number, highDiceMinOverlap?: number, highDiceThreshold?: number }} [opts]
+ * @returns {boolean}
+ */
+export function hasStrongHeadlineOverlap(
+  a,
+  b,
+  { minOverlap = 4, minDice = 0.7, highDiceMinOverlap = 3, highDiceThreshold = 0.92 } = {}
+) {
+  const numsA = new Set(String(a?.headline || "").match(/\d+/g) || []);
+  const numsB = new Set(String(b?.headline || "").match(/\d+/g) || []);
+  if (numsA.size > 0 && numsB.size > 0 && countSetOverlap(numsA, numsB) === 0) {
+    return false;
+  }
+
+  const tokA = new Set(extractNormalizedContentTokens(a?.headline || ""));
+  const tokB = new Set(extractNormalizedContentTokens(b?.headline || ""));
+  if (tokA.size === 0 || tokB.size === 0) return false;
+  const overlap = countSetOverlap(tokA, tokB);
+  const dice = (2 * overlap) / (tokA.size + tokB.size);
+  return (
+    (overlap >= minOverlap && dice >= minDice) ||
+    (overlap >= highDiceMinOverlap && dice >= highDiceThreshold)
+  );
 }
 
 /**
@@ -294,6 +331,14 @@ export function isSameLiveMatch(a, b) {
   return ov >= 2 && dice >= 0.5;
 }
 
+const isVerbatimHeadlinePair = (a, b) =>
+  hasStrongHeadlineOverlap(a, b, {
+    minOverlap: 4,
+    minDice: 0.85,
+    highDiceMinOverlap: 3,
+    highDiceThreshold: 0.92,
+  });
+
 /**
  * Find candidate pairs within structural constraints exceeding similarity threshold.
  * @param {object[]} articles
@@ -305,7 +350,7 @@ export function findCandidatePairs(articles, threshold = 0.74) {
   for (let i = 0; i < articles.length; i++) {
     for (let j = i + 1; j < articles.length; j++) {
       if (!canArticlesPotentiallyMerge(articles[i], articles[j])) continue;
-      if (isSameLiveMatch(articles[i], articles[j])) {
+      if (isSameLiveMatch(articles[i], articles[j]) || isVerbatimHeadlinePair(articles[i], articles[j])) {
         candidates.push({ i, j, similarity: 0.99 });
         continue;
       }
@@ -332,7 +377,7 @@ export function findCandidatePairs(articles, threshold = 0.74) {
  */
 export function judgePairDeterministic(a, b) {
   if (!canArticlesPotentiallyMerge(a, b)) return false;
-  if (isSameLiveMatch(a, b)) return true;
+  if (isSameLiveMatch(a, b) || isVerbatimHeadlinePair(a, b)) return true;
 
   const entA = new Set(canonicalizeEntityKeys(a.entityKeys || [], getPersonIds(a)));
   const entB = new Set(canonicalizeEntityKeys(b.entityKeys || [], getPersonIds(b)));
@@ -431,20 +476,21 @@ export async function judgeCandidatePairsWithGemini(
 ) {
   if (!Array.isArray(pairs) || pairs.length === 0) return [];
 
-  const shortlistedAll = pairs
-    .filter((p) => canArticlesPotentiallyMerge(articles[p.i], articles[p.j]))
-    .slice(0, 120);
-
-  // Auto-accept deterministic same-match live tickers so score/minute drift never splits cards or wastes AI tokens
+  // Auto-accept deterministic same-match live tickers and verbatim headline syndications BEFORE
+  // capping the AI Judge shortlist so duplicates never slip past cap limits or Judge flakiness.
   const acceptedAll = [];
-  const shortlisted = [];
-  for (const p of shortlistedAll) {
-    if (isSameLiveMatch(articles[p.i], articles[p.j])) {
+  const remaining = [];
+  for (const p of pairs) {
+    const a = articles[p.i];
+    const b = articles[p.j];
+    if (!canArticlesPotentiallyMerge(a, b)) continue;
+    if (isSameLiveMatch(a, b) || isVerbatimHeadlinePair(a, b)) {
       acceptedAll.push(p);
     } else {
-      shortlisted.push(p);
+      remaining.push(p);
     }
   }
+  const shortlisted = remaining.slice(0, 120);
 
   if (!apiKey || shortlisted.length === 0) {
     return [
