@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Header } from "@/components/Header";
 import { CategoryBar } from "@/components/CategoryBar";
 import { StoryCard } from "@/components/StoryCard";
@@ -11,14 +11,16 @@ import { BentoPulseRow } from "@/components/BentoPulseRow";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
 import {
   subscribeToStories,
-  getStoriesFromFirestore,
+  refreshStoriesFromServer,
   getStoriesFromCdnFeed,
 } from "@/lib/firestoreService";
 import {
   isFreshRealStory,
   filterStoriesForView,
   formatRelativeHebrewTime,
+  summarizeFeedRefresh,
   FeedTab,
+  RefreshSummary,
 } from "@/lib/storyFilters";
 import { ENTITY_CATALOG } from "@/lib/entityCatalog";
 import {
@@ -32,7 +34,7 @@ import {
   ThemeMode,
   UserPreferences,
 } from "@/lib/personalization";
-import { Filter, Bookmark, Sparkles } from "lucide-react";
+import { Filter, Bookmark, Sparkles, CheckCircle2, RefreshCw, WifiOff } from "lucide-react";
 
 const STORIES_CACHE_KEY = "sportpulse_cached_stories_v14";
 const USER_PREFS_KEY = "sportpulse_user_prefs_v1";
@@ -50,7 +52,10 @@ export default function Home() {
   const [selectedCategory, setSelectedCategory] = useState<SportCategory>("all");
   const [currentBottomTab, setCurrentBottomTab] = useState<FeedTab>("breaking");
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastUpdatedText, setLastUpdatedText] = useState("עודכן עכשיו");
+  const [lastUpdatedText] = useState("עודכן עכשיו");
+  const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
+  const [refreshToast, setRefreshToast] = useState<RefreshSummary | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [nowTs, setNowTs] = useState<number | null>(null);
   const [activeModalStory, setActiveModalStory] = useState<Story | null>(null);
   const [activeModalArticle, setActiveModalArticle] = useState<SourceArticle | null>(null);
@@ -239,38 +244,76 @@ export default function Home() {
       mounted = false;
       clearTimeout(loadingFailsafe);
       clearInterval(tickerTimer);
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
     };
   }, []);
 
+  const showToast = useCallback((summary: RefreshSummary) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setRefreshToast(summary);
+    toastTimerRef.current = setTimeout(() => {
+      setRefreshToast(null);
+      toastTimerRef.current = null;
+    }, 3800);
+  }, []);
+
+  /**
+   * Perform an explicit server-first feed refresh (`getDocsFromServer` + cache-busted CDN fallback),
+   * update relative timestamps immediately, scroll back to the top if scrolled down, and show a crisp
+   * status toast reporting new/updated story counts or connectivity status.
+   */
   const handleRefresh = async () => {
+    if (isRefreshing) return;
     setIsRefreshing(true);
+    const startedAt = Date.now();
+    if (typeof window !== "undefined" && window.scrollY > 120) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
     try {
-      const firestorePromise = getStoriesFromFirestore();
-      const timeoutPromise = new Promise<Story[]>((resolve) =>
-        setTimeout(() => resolve([]), INITIAL_LOAD_TIMEOUT_MS)
+      const result = await refreshStoriesFromServer(3500);
+      const checkedAt = Date.now();
+      setNowTs(checkedAt);
+
+      const fresh = (result.stories || []).filter((st) => isFreshRealStory(st, checkedAt));
+      const summary = summarizeFeedRefresh(
+        stories,
+        fresh.length > 0 ? fresh : stories,
+        result.ok,
+        checkedAt
       );
-      let latestStories = await Promise.race([firestorePromise, timeoutPromise]);
-      if (latestStories.length === 0) {
-        latestStories = await getStoriesFromCdnFeed("all", 4000);
+
+      // Ensure at least a 350ms spin so the user sees immediate tactile confirmation of the tap
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 350) {
+        await new Promise((resolve) => setTimeout(resolve, 350 - elapsed));
       }
-      const fresh = (latestStories || []).filter((st) => isFreshRealStory(st));
-      if (fresh.length > 0) {
-        setStories(fresh);
-        setLastUpdatedText("עודכן עכשיו מסונכרן");
-        try {
-          localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
-        } catch {
-          // Ignore storage errors
+
+      if (result.ok) {
+        setLastCheckedAt(checkedAt);
+        if (fresh.length > 0) {
+          setStories(fresh);
+          try {
+            localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(fresh));
+          } catch {
+            // Ignore storage errors
+          }
         }
       }
+      showToast(summary);
     } catch (err) {
       console.error("Refresh error:", err);
+      showToast(summarizeFeedRefresh(stories, stories, false, Date.now()));
     } finally {
       setIsLoading(false);
-      setTimeout(() => setIsRefreshing(false), 500);
+      setIsRefreshing(false);
     }
   };
 
@@ -335,6 +378,10 @@ export default function Home() {
   }, [stories, currentBottomTab, selectedCategory, savedStoryIds, nowTs]);
 
   const headerUpdatedText = useMemo(() => {
+    if (isRefreshing) return "בודק עדכונים...";
+    if (lastCheckedAt !== null && nowTs !== null && nowTs - lastCheckedAt < 60_000) {
+      return "נבדק עכשיו · מסונכרן";
+    }
     if (nowTs === null || stories.length === 0) return lastUpdatedText;
     const latestTs = stories.reduce(
       (max, st) =>
@@ -346,7 +393,7 @@ export default function Home() {
     if (!latestTs) return lastUpdatedText;
     const rel = formatRelativeHebrewTime(latestTs, lastUpdatedText, nowTs);
     return rel === "עכשיו" ? "עודכן עכשיו מסונכרן" : `עודכן ${rel}`;
-  }, [stories, nowTs, lastUpdatedText]);
+  }, [isRefreshing, lastCheckedAt, stories, nowTs, lastUpdatedText]);
 
   const { primaryStories, backfillStories, isPersonalized } = useMemo(() => {
     if (currentBottomTab === "saved" || selectedCategory !== "all") {
@@ -395,6 +442,33 @@ export default function Home() {
         onOpenOnboarding={() => setShowOnboardingModal(true)}
         followedCount={totalFollowedCount}
       />
+
+      {refreshToast && (
+        <div className="fixed top-[72px] inset-x-0 z-50 flex justify-center px-4 pointer-events-none">
+          <button
+            type="button"
+            role="status"
+            aria-live="polite"
+            onClick={() => setRefreshToast(null)}
+            className={`pointer-events-auto max-w-full inline-flex items-center gap-2 px-3.5 py-2 rounded-full text-xs font-semibold shadow-xl backdrop-blur-md border transition active:scale-95 ${
+              refreshToast.tone === "success"
+                ? "bg-emerald-950/90 text-emerald-100 border-emerald-400/50"
+                : refreshToast.tone === "error"
+                ? "bg-rose-950/90 text-rose-100 border-rose-400/50"
+                : "bg-slate-900/90 text-slate-100 border-[var(--accent)]/40"
+            }`}
+          >
+            {refreshToast.tone === "success" ? (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            ) : refreshToast.tone === "error" ? (
+              <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            )}
+            <span className="truncate">{refreshToast.message}</span>
+          </button>
+        </div>
+      )}
 
       <CategoryBar
         selectedCategory={selectedCategory}

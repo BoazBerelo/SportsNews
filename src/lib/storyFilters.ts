@@ -14,6 +14,110 @@ export const MAX_LIVE_TICKER_AGE_MS = 2.5 * 3600 * 1000;
 /** Supported bottom-tab views in the SportPulse main feed (defaults to `breaking`). */
 export type FeedTab = "breaking" | "stories" | "saved";
 
+/** Structured summary returned after a manual feed refresh attempt. */
+export interface RefreshSummary {
+  newCount: number;
+  updatedCount: number;
+  tone: "success" | "neutral" | "error";
+  message: string;
+}
+
+/**
+ * Format local clock time as `HH:MM` (24-hour) from a timestamp for crisp user feedback.
+ */
+function formatLocalClockTime(tsMs: number): string {
+  const safeTs = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now();
+  const d = new Date(safeTs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Summarize what changed after a manual refresh (new stories, updated clusters, up-to-date, or offline).
+ * WHY: Makes manual refresh behavior explicit so users know immediately whether fresh articles arrived
+ * or whether the feed was already synchronized in real time.
+ * @param previousStories - Stories currently displayed prior to the refresh request.
+ * @param nextStories - Fresh stories received from the server/CDN.
+ * @param ok - True when at least one authoritative server/CDN response succeeded.
+ * @param checkedAtMs - Completion timestamp in epoch ms.
+ * @returns Structured RefreshSummary for the UI feedback toast.
+ */
+export function summarizeFeedRefresh(
+  previousStories: Story[],
+  nextStories: Story[],
+  ok: boolean,
+  checkedAtMs: number = Date.now()
+): RefreshSummary {
+  if (!ok) {
+    return {
+      newCount: 0,
+      updatedCount: 0,
+      tone: "error",
+      message: "לא ניתן להתחבר לשרת כרגע · מוצג המידע השמור",
+    };
+  }
+
+  const prevById = new Map<string, Story>();
+  for (const st of Array.isArray(previousStories) ? previousStories : []) {
+    if (st?.id) prevById.set(st.id, st);
+  }
+
+  let newCount = 0;
+  let updatedCount = 0;
+  for (const st of Array.isArray(nextStories) ? nextStories : []) {
+    if (!st?.id) continue;
+    const prev = prevById.get(st.id);
+    if (!prev) {
+      newCount += 1;
+      continue;
+    }
+    const prevArts = prev.articles?.length || 0;
+    const nextArts = st.articles?.length || 0;
+    const prevTs = prev.pubDateTimestamp || 0;
+    const nextTs = st.pubDateTimestamp || 0;
+    if (prev.headline !== st.headline || prevArts !== nextArts || prevTs !== nextTs) {
+      updatedCount += 1;
+    }
+  }
+
+  const timeLabel = formatLocalClockTime(checkedAtMs);
+  if (newCount === 1) {
+    return {
+      newCount,
+      updatedCount,
+      tone: "success",
+      message: `נוספה כתבה חדשה אחת · עודכן ב־${timeLabel}`,
+    };
+  }
+  if (newCount > 1) {
+    return {
+      newCount,
+      updatedCount,
+      tone: "success",
+      message: `נוספו ${newCount} כתבות חדשות · עודכן ב־${timeLabel}`,
+    };
+  }
+  if (updatedCount > 0) {
+    return {
+      newCount: 0,
+      updatedCount,
+      tone: "success",
+      message:
+        updatedCount === 1
+          ? `עודכנה כתבה אחת · נבדק ב־${timeLabel}`
+          : `עודכנו ${updatedCount} כתבות · נבדק ב־${timeLabel}`,
+    };
+  }
+
+  return {
+    newCount: 0,
+    updatedCount: 0,
+    tone: "neutral",
+    message: `הפיד כבר מעודכן · נבדק ב־${timeLabel}`,
+  };
+}
+
 /**
  * Determine whether a story represents an in-progress live match ticker.
  * WHY: A 90-minute match ticker ("דקה 6: ארסנל - מנ. סיטי 0:0") must expire automatically
