@@ -2,6 +2,12 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.8] - 2026-12-01 (`fix/hebrew-event-phase-boundaries`)
+
+### Fixed
+- **Hebrew Unicode Boundary Fix in `detectEventPhase()` (`src/scripts/engine/extractEvent.mjs`)**: Added explicit Unicode Hebrew boundaries (`(?<![\u0590-\u05ff])...(?![\u0590-\u05ff])`, permitting optional `ו`/`ש` prefixes) to result and aftermath verb matchers so past-tense verbs like `ניצח` no longer false-match inside nouns such as `ניצחון` (`"להשיג ניצחון"` on pre-match previews or `"אחרי הניצחון"` in aftermath articles), replaced broken JS `\b` on `^חי\b` with lookahead boundary `^חי(?=[\s:|\-]|$)`, and added `תארח`/`יארח` to `pre_match` cues.
+- **Cron Run `46641599294` Regression & Docs (`tests/engine/golden.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests proving previews mentioning `"להשיג ניצחון"` resolve cleanly as `pre_match`, `"אחרי הניצחון"` resolves as `aftermath`, `וניצחה`/`ניצחה` resolves as `final_result`, and synced `docs/ENGINE_ARCHITECTURE.md`.
+
 ## [0.5.7] - 2026-12-01 (`fix/client-refresh-ux-and-server-fetch`)
 
 ### Fixed & Added

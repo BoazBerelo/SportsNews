@@ -1553,4 +1553,22 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
     assert.equal(clusters.length, 1);
     assert.equal(clusters[0].length, 2);
   });
+
+  it("enforces Hebrew boundaries in detectEventPhase() so 'ניצחון' never triggers final_result over pre_match/aftermath (run 46641599294 regression)", () => {
+    assert.equal(
+      detectEventPhase({
+        headline:
+          "טוטנהאם הוטספור תארח את פולהאם במסגרת הפרמייר ליג ביום חמישי באצטדיון טוטנהאם הוטספור, במטרה להשיג ניצחון שישי מדביק מתוך שבעה משחקים.",
+      }),
+      "pre_match"
+    );
+    assert.equal(
+      detectEventPhase({ headline: "אחרי הניצחון הגדול: המאמן מגיב לשאלות העיתונאים" }),
+      "aftermath"
+    );
+    assert.equal(detectEventPhase({ headline: "מכבי חיפה ניצחה 1:3" }), "final_result");
+    assert.equal(detectEventPhase({ headline: "ברצלונה שלטה וניצחה 0:2" }), "final_result");
+    assert.equal(detectEventPhase({ headline: "חי: ארסנל - מנ. סיטי 0:0" }), "live");
+    assert.notEqual(detectEventPhase({ headline: "חיפה מתכוננת למשחק הליגה" }), "live");
+  });
 });
