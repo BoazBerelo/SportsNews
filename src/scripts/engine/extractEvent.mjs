@@ -397,6 +397,19 @@ export function stripLiveNoiseForMatchKey(text = "") {
     .trim();
 }
 
+// WHY: Enforce Unicode Hebrew boundaries around past-tense result verbs (allowing optional
+// conjunction/relativizer prefixes `ו`/`ש`) so `ניצח` can NEVER match inside nouns like
+// `ניצחון` ("להשיג ניצחון", "אחרי הניצחון"), which previously broke previews and shadowed aftermath cues.
+const HE_FINAL_RESULT_VERB_RX =
+  /(?<![\u0590-\u05ff])[וש]?(?:ניצחה|ניצחו|ניצח|גברה|גברו|הביסה|הביסו|הובסה|הובסו|הובס|הפסידה|הפסידו|הפסיד|סיימה בתיקו|סיימו בתיקו|הודחה|הודחו|חזרה לפסגה עם)(?![\u0590-\u05ff])/;
+const EN_FINAL_RESULT_RX =
+  /\b(?:defeated|beats?|win over|loss to|dumps|ends.*wait|nightmare.*debut|thrashing)\b/i;
+const HE_AFTERMATH_RX =
+  /(?<![\u0590-\u05ff])(?:הודה|הגיב|לאחר ההפסד|אחרי ההפסד|לאחר הניצחון|אחרי הניצחון|אחרי המשחק)(?![\u0590-\u05ff])/;
+const EN_AFTERMATH_RX = /\b(?:admits|following.*loss|after.*defeat|reacts)\b/i;
+const PRE_MATCH_CUE_RX =
+  /(?:(?<![\u0590-\u05ff])(?:לקראת|מתכוננת|מוכן לבכורה|עשוי לפתוח|בסגל למשחק|צפוי לפתוח|באה לטיול|הדרבי.*חוזר|סופרת לאחור|תתארח אצל|תארח|יארח)(?![\u0590-\u05ff])|\b(?:preview|could miss|ahead of|prepares for|ready for debut)\b)/i;
+
 /**
  * Detect structural match/event lifecycle phase (`live`, `final_result`, `aftermath`,
  * `pre_match`, or `general`) from headline and lead without club hardcoding.
@@ -412,7 +425,7 @@ export function detectEventPhase(article) {
 
   // 1. Live in-progress tickers detected strictly from headline markers
   if (
-    /^(?:חי\b|שידור חי|דקה \d+|מחצית|רבע \d+)/i.test(head) ||
+    /^(?:חי(?=[\s:|\-]|$)|שידור חי|דקה \d+|מחצית|רבע \d+)/i.test(head) ||
     /שידור חי/.test(head) ||
     /\((?:מחצית|דקה \d+|סיום חלקי)\)/i.test(head) ||
     /(?:^חי\s+ב[\u0590-\u05ffa-z0-9]+:|\b(?:live|ht|half[- ]?time)\b)/i.test(head)
@@ -420,32 +433,22 @@ export function detectEventPhase(article) {
     return "live";
   }
 
-  // 2. Final scorelines and match results take priority over preview phrasing in quotes
+  // 2. Final scorelines and bounded match-result verbs take priority over preview phrasing in quotes
   if (
-    /(?:ניצחה|ניצח|גברה|הביסה|הובסו?|הפסידה|סיימה בתיקו|הודחה|הודחו|חזרה לפסגה עם|\bdefeated\b|\bbeats?\b|\bwin over\b|\bloss to\b|\bdumps\b|\bends.*wait\b|\bnightmare.*debut\b|\bthrashing\b)/i.test(
-      headAndLead
-    ) ||
+    HE_FINAL_RESULT_VERB_RX.test(headAndLead) ||
+    EN_FINAL_RESULT_RX.test(headAndLead) ||
     /(?:^|[\s,(])\d{1,3}:\d{1,3}(?:[\s),.]|$).*(?:על|מול|נגד|\bover\b|\bagainst\b)/i.test(head)
   ) {
     return "final_result";
   }
 
   // 3. Explicit post-match reaction/interview aftermath
-  if (
-    /(?:הודה|הגיב|לאחר ההפסד|אחרי ההפסד|אחרי הניצחון|אחרי המשחק|\badmits\b|\bfollowing.*loss\b|\bafter.*defeat\b|\breacts\b)/i.test(
-      headAndLead
-    )
-  ) {
+  if (HE_AFTERMATH_RX.test(headAndLead) || EN_AFTERMATH_RX.test(headAndLead)) {
     return "aftermath";
   }
 
   // 4. Pre-match preview cues (including leading schedule kickoff times like "01:00: ...")
-  if (
-    /^\d{1,2}:\d{2}\s*:/.test(head) ||
-    /(?:לקראת|מתכוננת|מוכן לבכורה|עשוי לפתוח|בסגל למשחק|צפוי לפתוח|באה לטיול|הדרבי.*חוזר|סופרת לאחור|תתארח אצל|\bpreview\b|\bcould miss\b|\bahead of\b|\bprepares for\b|\bready for debut\b)/i.test(
-      headAndLead
-    )
-  ) {
+  if (/^\d{1,2}:\d{2}\s*:/.test(head) || PRE_MATCH_CUE_RX.test(headAndLead)) {
     return "pre_match";
   }
 
