@@ -23,6 +23,7 @@ import {
 } from "../../src/scripts/engine/clusterEngine.mjs";
 import {
   buildStoryObject,
+  deduplicateFinalStories,
   determineStoryType,
   planFirestoreSyncDeletes,
   suppressRoundupDuplicateStories,
@@ -316,6 +317,87 @@ describe("Story Schema Contract & buildStoryObject", () => {
       },
     ]);
     assert.deepEqual(dedupedRoundups.map((s) => s.id), ["cluster-single-wiz"]);
+
+    const dedupedSameRoundups = suppressRoundupDuplicateStories([
+      {
+        id: "cluster-roundup-ashdod-1",
+        category: "israeli-football",
+        articleKind: "roundup_multi_event",
+        independentSourceCount: 1,
+        wordCount: 320,
+        pubDateTimestamp: Date.UTC(2026, 10, 30, 20, 0),
+        headline: "אשדוד חזרה לפסגה, בני יהודה מעדה מול עפולה",
+      },
+      {
+        id: "cluster-roundup-ashdod-2",
+        category: "israeli-football",
+        articleKind: "roundup_multi_event",
+        independentSourceCount: 1,
+        wordCount: 540,
+        pubDateTimestamp: Date.UTC(2026, 10, 30, 21, 0),
+        headline: "מ.ס. אשדוד חזרה לפסגה, בני יהודה חילצה 3:3 בעפולה",
+      },
+    ]);
+    assert.deepEqual(dedupedSameRoundups.map((s) => s.id), ["cluster-roundup-ashdod-2"]);
+
+    const nowTs = Date.UTC(2026, 10, 30, 22, 0);
+    const dedupedSingles = deduplicateFinalStories([
+      {
+        id: "cluster-latvia-1",
+        category: "israeli-basketball",
+        competitionBadge: "ספורט עולמי",
+        articleKind: "single_event",
+        subEventType: "match_coverage",
+        eventPhase: "final_result",
+        independentSourceCount: 1,
+        wordCount: 280,
+        pubDateTimestamp: nowTs - 15 * 60 * 1000,
+        headline: "ממשיכה לאכזב: ישראל הפסידה 84:73 ללטביה",
+        articles: [
+          {
+            id: "a-ynet",
+            sourceId: "ynet",
+            sourceName: "Ynet ספורט",
+            sourceLang: "he",
+            headline: "ממשיכה לאכזב: ישראל הפסידה 84:73 ללטביה",
+            originalUrl: "https://ynet.co.il/sport/latvia-1",
+            publishedAt: "21:45",
+            pubDateTimestamp: nowTs - 15 * 60 * 1000,
+            contentParagraphs: ["ישראל הפסידה 84:73 ללטביה במוקדמות."],
+            wordCount: 280,
+          },
+        ],
+      },
+      {
+        id: "cluster-latvia-2",
+        category: "israeli-basketball",
+        competitionBadge: "נבחרת ישראל",
+        articleKind: "single_event",
+        subEventType: "match_coverage",
+        eventPhase: "final_result",
+        independentSourceCount: 1,
+        wordCount: 310,
+        pubDateTimestamp: nowTs - 5 * 60 * 1000,
+        headline: "ממשיכה לאכזב: ישראל הפסידה 84:73 ללטביה",
+        articles: [
+          {
+            id: "a-one",
+            sourceId: "one",
+            sourceName: "ONE",
+            sourceLang: "he",
+            headline: "ממשיכה לאכזב: ישראל הפסידה 84:73 ללטביה",
+            originalUrl: "https://one.co.il/latvia-2",
+            publishedAt: "21:55",
+            pubDateTimestamp: nowTs - 5 * 60 * 1000,
+            contentParagraphs: ["נבחרת ישראל נכנעה 84:73 ללטביה."],
+            wordCount: 310,
+          },
+        ],
+      },
+    ]);
+    assert.equal(dedupedSingles.length, 1);
+    assert.equal(dedupedSingles[0].articles.length, 2);
+    assert.equal(dedupedSingles[0].independentSourceCount, 2);
 
     const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
     const missingCheck = validateStoryContract(missingFields);

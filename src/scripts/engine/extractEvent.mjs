@@ -138,9 +138,13 @@ export function matchesTermSafely(text, term) {
   return text.includes(term.toLowerCase());
 }
 
+// Strip generic federation/club suffix drift (`_national_team`, `_nt`, `_fc`, `_bc`, `_cf`, `_sc`)
+// WHY: Prevents cross-batch Gemini slug differences (e.g. `israel` vs `israel_national_team`) from splitting identical events.
+const ENTITY_SLUG_SUFFIX_RX = /_(?:national_team|nt|fc|bc|cf|sc)$/;
+
 /**
  * Normalize composite `{sport}:{gender}:{club_slug}` entity keys by lowercasing,
- * folding hyphens/whitespace to underscores, and filtering generic league/sport slugs.
+ * folding hyphens/whitespace to underscores, stripping generic club/NT suffixes, and filtering generic league/sport slugs.
  * Also drops slugs matching extracted people names so player names never pollute club keys.
  * @param {string[]} [keys=[]]
  * @param {string[]} [people=[]]
@@ -158,7 +162,11 @@ export function canonicalizeEntityKeys(keys = [], people = []) {
     if (parts.length !== 3) continue;
     const sport = parts[0].replace(/[\s-]+/g, "_");
     const gender = parts[1].replace(/[\s-]+/g, "_");
-    const slug = parts[2].replace(/[\s-]+/g, "_").replace(/^_+|_+$/g, "");
+    let slug = parts[2].replace(/[\s-]+/g, "_").replace(/^_+|_+$/g, "");
+    const stripped = slug.replace(ENTITY_SLUG_SUFFIX_RX, "");
+    if (stripped && !GENERIC_NON_CLUB_ENTITY_SLUGS.has(stripped)) {
+      slug = stripped;
+    }
     if (!slug || GENERIC_NON_CLUB_ENTITY_SLUGS.has(slug) || peopleSet.has(slug)) continue;
     out.add(`${sport}:${gender}:${slug}`);
   }
@@ -497,9 +505,25 @@ const WORLD_FOOTBALL_BADGES = new Set([
   "ליגת האלופות",
   "הליגה האירופית",
   "קונפרנס ליג",
+  "גביע העולם",
+  "צ'מפיונשיפ",
+  "הגביע האנגלי",
   "גביע ליברטדורס",
   "mls",
   "כדורגל אירופי ועולמי",
+]);
+
+// Foreign domestic & FIFA/UK tournaments that must never sit under Israeli football ("ליגת העל ונבחרת")
+const STRICT_NON_ISRAELI_FOOTBALL_BADGES = new Set([
+  "גביע העולם",
+  "פרמייר ליג",
+  "לה ליגה",
+  "סרייה a",
+  "בונדסליגה",
+  "צ'מפיונשיפ",
+  "הגביע האנגלי",
+  "גביע ליברטדורס",
+  "mls",
 ]);
 
 const ISRAELI_FOOTBALL_BADGES = new Set([
@@ -515,12 +539,43 @@ const ISRAELI_BASKETBALL_BADGES = new Set([
   "כדורסל ישראלי",
 ]);
 
+const SCORELINE_PAIR_RX = /(?<!\d)(\d{2,3})\s*[:\-]\s*(\d{2,3})(?!\d)/g;
+const NON_SCORE_UNIT_FOLLOW_RX =
+  /^\s*(?:מיליון|אלף|אחוז|אחוזים|שקל|שקלים|דולר|דולרים|אירו|יורו|שעות|ימים|דקות|million|thousand|percent|%|m\b|k\b)/i;
+
+/**
+ * Detect structural basketball final/live scorelines (e.g. `84:73`, `126:130`)
+ * from headline/lead text without relying on team names.
+ * WHY: Mathematically excludes 24h kickoff times (`21:30`, `23:55`), football scores (`3:3`),
+ * and currency/percentage ranges (`50-60 מיליון אירו`), preventing unlabelled national-team
+ * basketball scores from misrouting into football categories.
+ * @param {string} [text=""]
+ * @returns {boolean}
+ */
+export function hasBasketballScoreline(text = "") {
+  const str = String(text || "");
+  if (!str) return false;
+  SCORELINE_PAIR_RX.lastIndex = 0;
+  let match;
+  while ((match = SCORELINE_PAIR_RX.exec(str)) !== null) {
+    const a = Number(match[1]);
+    const b = Number(match[2]);
+    const trailing = str.slice(match.index + match[0].length);
+    if (NON_SCORE_UNIT_FOLLOW_RX.test(trailing)) continue;
+    if (Math.min(a, b) >= 25 && Math.max(a, b) >= 50 && Math.max(a, b) <= 220) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Normalize resolved category so:
- * - Israeli football badges (`ליגת העל`, `ליגה לאומית`, `גביע המדינה`, `נבחרת ישראל`) route to `"israeli-football"`;
+ * - Israeli football badges (`ליגת העל`, `ליגה לאומית`, `גביע המדינה`, `נבחרת ישראל` with football) route to `"israeli-football"`;
  * - European & World football (excluding dedicated Tottenham/Israeli football) routes to `"uefa-tournaments"`;
- * - `"NBA"` routes to `"nba"`, `"יורוליג"`/`"יורוקאפ"` route to `"euroleague"`, and Israeli basketball routes to `"israeli-basketball"`.
- * WHY: Prevents domestic Israeli leagues from leaking into `"uefa-tournaments"` and keeps `"global-stories"` strictly for other global sports (F1, Tennis, WWE).
+ * - `"NBA"` routes to `"nba"`, `"יורוליג"`/`"יורוקאפ"` route to `"euroleague"`, Israeli basketball (including basketball `נבחרת ישראל`) routes to `"israeli-basketball"`,
+ *   and basketball items can never stay in football categories (`israeli-football`, `uefa-tournaments`, `tottenham`).
+ * WHY: Prevents domestic Israeli leagues from leaking into `"uefa-tournaments"`, prevents basketball from leaking into football, and keeps `"global-stories"` strictly for other global sports.
  * @param {string} [sport="football"]
  * @param {string} [category="global-stories"]
  * @param {string} [competitionBadge=""]
@@ -538,6 +593,9 @@ export function normalizeStoryCategory(
   if (ISRAELI_FOOTBALL_BADGES.has(badgeLower) && sport === "football" && safeCat !== "tottenham") {
     return "israeli-football";
   }
+  if (sport === "football" && safeCat === "israeli-football" && STRICT_NON_ISRAELI_FOOTBALL_BADGES.has(badgeLower)) {
+    return "uefa-tournaments";
+  }
   if (sport === "football" && safeCat !== "tottenham" && safeCat !== "israeli-football") {
     return "uefa-tournaments";
   }
@@ -549,6 +607,17 @@ export function normalizeStoryCategory(
   }
   if (ISRAELI_BASKETBALL_BADGES.has(badgeLower)) {
     return "israeli-basketball";
+  }
+  if (sport === "basketball") {
+    if (badgeLower === "נבחרת ישראל" || safeCat === "israeli-basketball") {
+      return "israeli-basketball";
+    }
+    if (safeCat === "israeli-football") {
+      return "israeli-basketball";
+    }
+    if (safeCat === "uefa-tournaments" || safeCat === "tottenham") {
+      return "global-stories";
+    }
   }
   if (safeCat === "global-stories" && WORLD_FOOTBALL_BADGES.has(badgeLower)) {
     return "uefa-tournaments";
@@ -614,8 +683,15 @@ export function extractEventDeterministic(article) {
   const isNba = hasExplicitNbaCues && !hasEuroleagueCues && !(hasIsraeliBballCues && !matchesTermSafely(headAndExcerpt, "nba"));
   const isEuroleague = hasEuroleagueCues;
   const isIsraeliBball = !isNba && !isEuroleague && hasIsraeliBballCues;
+  const isGenericBasketball =
+    !isNba &&
+    !isEuroleague &&
+    !isIsraeliBball &&
+    article.feedHint !== "football" &&
+    article.feedHint !== "tottenham" &&
+    hasBasketballScoreline(headAndExcerpt);
 
-  if (isNba || isEuroleague || isIsraeliBball) {
+  if (isNba || isEuroleague || isIsraeliBball || isGenericBasketball) {
     sport = "basketball";
   } else if (
     article.feedHint !== "football" &&
@@ -646,9 +722,16 @@ export function extractEventDeterministic(article) {
     } else if (isNba) {
       category = "nba";
       competitionBadge = "NBA";
-    } else {
+    } else if (
+      hasIsraeliBballCues ||
+      matchesTermSafely(fullText, "ישראל") ||
+      explicitBadge === "נבחרת ישראל"
+    ) {
       category = "israeli-basketball";
       competitionBadge = explicitBadge || "כדורסל ישראלי";
+    } else {
+      category = "global-stories";
+      competitionBadge = explicitBadge || "כדורסל עולמי";
     }
   } else if (sport === "tennis") {
     category = "global-stories";
@@ -826,6 +909,7 @@ For each item return:
 - "category": strictly one of ["tottenham","israeli-football","uefa-tournaments","israeli-basketball","euroleague","nba","global-stories"].
   * Use "tottenham" ONLY if the article is genuinely about Tottenham Hotspur! Never assign "tottenham" to Chelsea, Man Utd, or Arsenal news even if feedHint="tottenham".
   * Use "uefa-tournaments" for ALL European & World Football (Premier League, La Liga, Serie A, Bundesliga, Champions/Europa/Conference League, MLS, Copa Libertadores, World Cup — every football story NOT Tottenham or Israeli football)!
+  * Use "israeli-football" ONLY for Israeli domestic football (Ligat HaAl, Liga Leumit, State Cup) or the Israel National Team — NEVER for foreign national teams or World Cup matches not involving Israel!
   * Use "global-stories" ONLY for non-football, non-basketball global sports (Formula 1, Tennis, MMA/UFC, WWE, Athletics, Olympics) — NEVER for Premier League or La Liga!
   * Israeli football clubs in Europa/Conference League may use "uefa-tournaments" or "israeli-football" consistently with the competitionBadge.
 - "competitionBadge": crisp Hebrew label of the ACTUAL competition covered today (e.g. "ליגת האלופות", "הליגה האירופית", "קונפרנס ליג", "פרמייר ליג", "לה ליגה", "ליגת העל", "נבחרת ישראל", "טוטנהאם · פרמייר ליג", "NBA", "יורוליג", "ליגת ווינר סל", "טניס עולמי", "ספורט עולמי").
