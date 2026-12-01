@@ -1,6 +1,7 @@
 import {
   collection,
   getDocs,
+  getDocsFromServer,
   query,
   orderBy,
   onSnapshot,
@@ -10,6 +11,13 @@ import {
 import { db } from "./firebase";
 import { Story } from "@/types/story";
 import { isLiveTickerStory, MAX_LIVE_TICKER_AGE_MS } from "./storyFilters";
+
+/** Outcome returned by an explicit manual server refresh request. */
+export interface RefreshFeedResult {
+  stories: Story[];
+  source: "firestore" | "cdn" | "offline";
+  ok: boolean;
+}
 
 const STORIES_COLLECTION = "stories";
 const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
@@ -102,36 +110,99 @@ function mapSnapshotToFreshStories(snapshot: QuerySnapshot<DocumentData>): Story
 /**
  * Fetch static CDN JSON feed snapshot (`/feeds/{category}.json`) with strict timeout.
  * WHY: CDN JSON loads in <100ms from Firebase Hosting edge cache so the UI never stalls
- * on cold Firestore WebChannel handshakes during startup.
+ * on cold Firestore WebChannel handshakes during startup. Pass `bustCache=true` during manual refresh
+ * to bypass browser/edge HTTP caches.
  * @param category - Feed slug (`all` or SportCategory).
  * @param timeoutMs - Abort timeout in milliseconds.
- * @returns Validated Story array, or `[]` if unavailable.
+ * @param bustCache - Append cache-busting query param and use `cache: "no-store"` when true.
+ * @returns Validated Story array, or `[]` if unavailable (or `null` when internal flag distinguishes network failure).
  */
-export async function getStoriesFromCdnFeed(
+async function fetchCdnFeedInternal(
   category: string = "all",
-  timeoutMs: number = 4000
-): Promise<Story[]> {
+  timeoutMs: number = 4000,
+  bustCache: boolean = false
+): Promise<{ stories: Story[]; ok: boolean }> {
   const safeCat = encodeURIComponent(category || "all");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const url = bustCache ? `/feeds/${safeCat}.json?t=${Date.now()}` : `/feeds/${safeCat}.json`;
 
   try {
-    const res = await fetch(`/feeds/${safeCat}.json`, {
-      cache: "no-cache",
+    const res = await fetch(url, {
+      cache: bustCache ? "no-store" : "no-cache",
       signal: ctrl.signal,
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { stories: [], ok: false };
     const payload = await res.json();
     const list = Array.isArray(payload?.stories) ? payload.stories : [];
     const normalized = list.map((item: DocumentData) =>
       normalizeStoryRecord(String(item.id || ""), item)
     );
-    return filterAndDedupeStories(normalized);
+    return { stories: filterAndDedupeStories(normalized), ok: true };
   } catch {
-    return [];
+    return { stories: [], ok: false };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Fetch static CDN JSON feed snapshot (`/feeds/{category}.json`) with strict timeout.
+ * @param category - Feed slug (`all` or SportCategory).
+ * @param timeoutMs - Abort timeout in milliseconds.
+ * @param bustCache - Bypass browser HTTP cache on manual refresh.
+ * @returns Validated Story array, or `[]` if unavailable.
+ */
+export async function getStoriesFromCdnFeed(
+  category: string = "all",
+  timeoutMs: number = 4000,
+  bustCache: boolean = false
+): Promise<Story[]> {
+  const res = await fetchCdnFeedInternal(category, timeoutMs, bustCache);
+  return res.stories;
+}
+
+/**
+ * Force an authoritative server refresh bypassing local Firestore persistence cache (`getDocsFromServer`)
+ * and falling back to a cache-busted CDN JSON fetch if Firestore is unreachable or times out.
+ * WHY: `getDocs()` can return stale/unchanged local cache while `onSnapshot` is mounted, making
+ * manual refresh look unresponsive; forcing server retrieval + CDN bust ensures real network sync.
+ * @param timeoutMs - Max wait in ms for `getDocsFromServer` before falling back cleanly.
+ * @returns Structured `RefreshFeedResult` with `stories`, `source`, and `ok`.
+ */
+export async function refreshStoriesFromServer(
+  timeoutMs: number = 3500
+): Promise<RefreshFeedResult> {
+  const storiesRef = collection(db, STORIES_COLLECTION);
+  const q = query(storiesRef, orderBy("createdAt", "desc"));
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const serverAttempt = getDocsFromServer(q)
+    .then((snap) => ({ ok: true as const, empty: snap.empty, stories: snap.empty ? [] : mapSnapshotToFreshStories(snap) }))
+    .catch(() => null)
+    .finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+
+  const timeoutAttempt = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+  });
+
+  const fsResult = await Promise.race([serverAttempt, timeoutAttempt]);
+  if (fsResult && fsResult.ok && fsResult.stories.length > 0) {
+    return { stories: fsResult.stories, source: "firestore", ok: true };
+  }
+
+  const cdnRes = await fetchCdnFeedInternal("all", Math.min(timeoutMs, 4000), true);
+  if (cdnRes.ok && cdnRes.stories.length > 0) {
+    return { stories: cdnRes.stories, source: "cdn", ok: true };
+  }
+
+  if (fsResult && fsResult.ok) {
+    return { stories: [], source: "firestore", ok: true };
+  }
+
+  return { stories: [], source: "offline", ok: false };
 }
 
 /**

@@ -17,6 +17,7 @@ import {
   isLiveTickerStory,
   filterStoriesForView,
   formatRelativeHebrewTime,
+  summarizeFeedRefresh,
   MAX_STORY_AGE_MS,
 } from "../../src/lib/storyFilters.ts";
 import {
@@ -292,6 +293,10 @@ describe("Instant CDN Startup & Non-Blocking Error Guards", () => {
     assert.ok(pageSource.includes("INITIAL_LOAD_TIMEOUT_MS"));
     assert.ok(cardSource.includes("formatRelativeHebrewTime("));
     assert.ok(serviceSource.includes("export async function getStoriesFromCdnFeed"));
+    assert.ok(serviceSource.includes("export async function refreshStoriesFromServer"));
+    assert.ok(serviceSource.includes("getDocsFromServer"));
+    assert.ok(pageSource.includes("refreshStoriesFromServer"));
+    assert.ok(pageSource.includes('role="status"'));
     assert.ok(serviceSource.includes("onError?.(error)"));
     // WHY: `/public/feeds/*.json` is gitignored on clean CI checkouts, while local pre-deploy builds strictly require `out/feeds/all.json`.
     if (!process.env.CI) {
@@ -487,7 +492,66 @@ describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-
     assert.ok(cardSrc.includes("סיקור בינלאומי מאת"));
     assert.equal(modalSrc.includes("Tier 1"), false);
     assert.ok(headerSrc.includes("החלף מצב תצוגה"));
+    assert.ok(headerSrc.includes("aria-busy={isRefreshing}"));
     assert.ok(modalSrc.includes("השורה התחתונה (TL;DR)"));
     assert.ok(modalSrc.includes("דווח על טעות באיחוד/תגית"));
+  });
+
+  it("summarizes manual refresh outcomes accurately across new, updated, unchanged, and offline states", () => {
+    const tCheck = new Date(2026, 11, 1, 13, 5, 0).getTime();
+    const baseStory = {
+      id: "cluster-ref-1",
+      headline: "טוטנהאם מתכוננת למשחק הליגה",
+      summary: "תקציר",
+      imageUrl: "/default-story-bg.jpg",
+      category: "tottenham",
+      categoryLabel: "טוטנהאם",
+      storyType: "breaking",
+      updatedAt: "לפני 10 דק׳",
+      pubDateTimestamp: tCheck - 600_000,
+      articles: [{ id: "a1", sourceId: "bbc" }],
+    };
+
+    const oneNew = summarizeFeedRefresh(
+      [baseStory],
+      [baseStory, { ...baseStory, id: "cluster-ref-2", headline: "חדשה שנייה" }],
+      true,
+      tCheck
+    );
+    assert.equal(oneNew.tone, "success");
+    assert.equal(oneNew.newCount, 1);
+    assert.equal(oneNew.message, "נוספה כתבה חדשה אחת · עודכן ב־13:05");
+
+    const twoNew = summarizeFeedRefresh(
+      [baseStory],
+      [
+        baseStory,
+        { ...baseStory, id: "cluster-ref-2" },
+        { ...baseStory, id: "cluster-ref-3" },
+      ],
+      true,
+      tCheck
+    );
+    assert.equal(twoNew.tone, "success");
+    assert.equal(twoNew.newCount, 2);
+    assert.equal(twoNew.message, "נוספו 2 כתבות חדשות · עודכן ב־13:05");
+
+    const updatedOnly = summarizeFeedRefresh(
+      [baseStory],
+      [{ ...baseStory, articles: [{ id: "a1" }, { id: "a2" }] }],
+      true,
+      tCheck
+    );
+    assert.equal(updatedOnly.tone, "success");
+    assert.equal(updatedOnly.updatedCount, 1);
+    assert.equal(updatedOnly.message, "עודכנה כתבה אחת · נבדק ב־13:05");
+
+    const unchanged = summarizeFeedRefresh([baseStory], [baseStory], true, tCheck);
+    assert.equal(unchanged.tone, "neutral");
+    assert.equal(unchanged.message, "הפיד כבר מעודכן · נבדק ב־13:05");
+
+    const offline = summarizeFeedRefresh([baseStory], [], false, tCheck);
+    assert.equal(offline.tone, "error");
+    assert.ok(offline.message.includes("לא ניתן להתחבר לשרת כרגע"));
   });
 });

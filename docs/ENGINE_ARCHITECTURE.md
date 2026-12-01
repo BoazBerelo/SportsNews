@@ -32,7 +32,7 @@ This document describes the modular news ingestion, deduplication, synthesis, an
 7. **Atomic Mirror Persistence, Client Freshness & Dynamic Relative Time:**
    - `planFirestoreSyncDeletes()` turns healthy runs (`validFinalStories.length >= minFreshGuard`) into an exact 1:1 mirror of `validFinalStories`, purging all superseded same-version cluster IDs (`schemaVersion: 14`) alongside expired docs via atomic `writeBatch` chunks.
    - `.github/workflows/refresh-cron.yml` triggers on staggered off-peak minutes (`7,27,47 * * * *`) to reduce `:00/:30` scheduler throttling.
-   - Client filters (`isFreshRealStory()`, `filterAndDedupeStories()`) enforce a `2.5h` live-ticker TTL on-device even if background syncing is delayed, and `formatRelativeHebrewTime()` keeps card and header timestamps accurate every 60 seconds.
+   - Client filters (`isFreshRealStory()`, `filterAndDedupeStories()`) enforce a `2.5h` live-ticker TTL on-device even if background syncing is delayed, `formatRelativeHebrewTime()` keeps card and header timestamps accurate every 60 seconds, and manual refresh (`refreshStoriesFromServer()` + `summarizeFeedRefresh()`) forces `getDocsFromServer(q)` / cache-busted `?t=` CDN sync while displaying an RTL status toast (`role="status"`).
    - Exports lightweight JSON snapshots to `public/feeds/all.json` and `public/feeds/{category}.json` (`gitignored`), which `src/app/page.tsx` hydrates immediately on startup via `getStoriesFromCdnFeed()` before syncing live Firestore updates in the background.
 
 ---

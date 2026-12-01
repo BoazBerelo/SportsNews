@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.5.7] - 2026-12-01 (`fix/client-refresh-ux-and-server-fetch`)
+
+### Fixed & Added
+- **Force-Server Manual Refresh & Cache-Bust (`src/lib/firestoreService.ts`)**: Added `refreshStoriesFromServer()` bypassing Firestore's offline cache via `getDocsFromServer(q)` and falling back to a cache-busted (`?t=...`, `cache: "no-store"`) CDN `/feeds/all.json` fetch whenever Firestore is unreachable or slow.
+- **Actionable Refresh Feedback Toast & Header Status Sync (`src/lib/storyFilters.ts`, `src/app/page.tsx`, `src/components/Header.tsx`)**: Added pure `summarizeFeedRefresh()` helper reporting exact new/updated story counts (`"נוספה כתבה חדשה אחת"`, `"נוספו X כתבות חדשות"`, `"עודכנו X כתבות"`), `"הפיד כבר מעודכן · נבדק ב־HH:MM"`, or an offline error banner in a dismissible floating RTL pill (`role="status"`), alongside `"בודק עדכונים..."` / `"נבדק עכשיו · מסונכרן"` header status updates, `aria-busy` spinner state, immediate relative clock tick, and smooth scroll-to-top.
+- **UI & Playwright E2E Refresh Coverage (`tests/ui/ui.test.mjs`, `tests/e2e/app.e2e.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests covering all 5 `summarizeFeedRefresh()` states and Playwright E2E Scenario #7 verifying cache-busted `?t=` fetch, unchanged/new/offline toast flows, and zero mobile horizontal overflow.
+
 ## [0.5.6] - 2026-12-01 (`fix/cron-dedupe-and-sport-routing`)
 
 ### Fixed

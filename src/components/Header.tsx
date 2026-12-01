@@ -92,9 +92,14 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={onRefresh}
             disabled={isRefreshing}
+            aria-busy={isRefreshing}
             aria-label="רענן נתונים"
             title="רענן נתונים"
-            className="p-2 rounded-xl glass-card text-[var(--text-secondary)] hover:text-[var(--accent)] transition active:scale-95 disabled:opacity-50"
+            className={`p-2 rounded-xl glass-card transition active:scale-95 disabled:opacity-70 ${
+              isRefreshing
+                ? "text-[var(--accent)] border-[var(--accent)]/50"
+                : "text-[var(--text-secondary)] hover:text-[var(--accent)]"
+            }`}
           >
             <RefreshCw
               className={`w-4 h-4 ${isRefreshing ? "animate-spin text-[var(--accent)]" : ""}`}

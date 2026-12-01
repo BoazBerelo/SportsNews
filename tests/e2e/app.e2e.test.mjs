@@ -581,4 +581,137 @@ describe("Real-Browser Playwright E2E Suite (Mobile 390x844 & Desktop 1280x800)"
       }
     );
   });
+
+  it("7. Manual Refresh forces cache-busted fetch, displays RTL status toast, injects new stories, and handles offline errors safely", async () => {
+    const baseNow = Date.now();
+    const mkStory = (id, headline, offsetMs = 600_000) => ({
+      id,
+      headline,
+      summary: `${headline} — תקציר מלא בעברית`,
+      imageUrl: "/default-story-bg.jpg",
+      category: "uefa-tournaments",
+      categoryLabel: "כדורגל אירופי ועולמי",
+      competitionBadge: "ליגת האלופות",
+      storyType: "breaking",
+      eventPhase: "final_result",
+      tldrBullets: [`נקודה עיקרית עבור ${headline}`],
+      originSourceName: "Ynet ספורט",
+      independentSourceCount: 2,
+      schemaVersion: 14,
+      updatedAt: "לפני 10 דק׳",
+      pubDateTimestamp: baseNow - offsetMs,
+      readingTimeMinutes: 1,
+      wordCount: 220,
+      articles: [
+        {
+          id: `art-${id}-1`,
+          sourceId: "ynet",
+          sourceName: "Ynet ספורט",
+          sourceLang: "he",
+          headline,
+          excerpt: "סיקור משחק מלא",
+          publishedAt: "12:50",
+          pubDateTimestamp: baseNow - offsetMs,
+          originalUrl: `https://ynet.co.il/sport/${id}`,
+          contentParagraphs: [`${headline}.`],
+          wordCount: 220,
+        },
+        {
+          id: `art-${id}-2`,
+          sourceId: "one",
+          sourceName: "ONE",
+          sourceLang: "he",
+          headline,
+          excerpt: "סיקור משחק מלא",
+          publishedAt: "12:52",
+          pubDateTimestamp: baseNow - offsetMs,
+          originalUrl: `https://one.co.il/${id}`,
+          contentParagraphs: [`${headline}.`],
+          wordCount: 210,
+        },
+      ],
+    });
+
+    const initialStories = [
+      mkStory("cluster-e2e-ref-1", "ארסנל ניצחה את ליברפול 1:2 במחזור המרכזי"),
+      mkStory("cluster-e2e-ref-2", "ברצלונה חזרה לפסגה אחרי 0:3 ביתי", 900_000),
+    ];
+    let currentFeedStories = initialStories;
+    let forceOffline = false;
+    const cacheBustedUrls = [];
+
+    await withBrowserPage(
+      browser,
+      {
+        viewport: { width: 390, height: 844 },
+        setup: async (ctx) => {
+          await ctx.route("**/feeds/all.json*", async (route) => {
+            const reqUrl = route.request().url();
+            if (reqUrl.includes("?t=")) {
+              cacheBustedUrls.push(reqUrl);
+            }
+            if (forceOffline) {
+              await route.abort();
+              return;
+            }
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json; charset=utf-8",
+              body: JSON.stringify({
+                generatedAt: new Date().toISOString(),
+                stories: currentFeedStories,
+              }),
+            });
+          });
+        },
+      },
+      async ({ page, pageErrors }) => {
+        await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+        await page
+          .locator("article h2", { hasText: "ארסנל ניצחה את ליברפול" })
+          .waitFor({ state: "visible", timeout: 10000 });
+
+        const refreshBtn = page.locator('header button[aria-label="רענן נתונים"]');
+
+        // 1. Unchanged server feed -> cache-busted request + neutral toast + "נבדק עכשיו" header
+        await refreshBtn.click();
+        const toast = page.locator('[role="status"]');
+        await toast.waitFor({ state: "visible", timeout: 8000 });
+        assert.ok(cacheBustedUrls.length >= 1, "Expected cache-busted ?t= CDN request on Refresh");
+        assert.ok((await toast.innerText()).includes("הפיד כבר מעודכן"));
+        await page.locator("header").getByText("נבדק עכשיו · מסונכרן").waitFor({ state: "visible" });
+
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth
+        );
+        assert.equal(overflow <= 1, true, `Unexpected horizontal overflow with toast on Mobile 390px: ${overflow}px`);
+
+        // 2. Server has 1 brand-new story -> renders immediately and toast announces "נוספה כתבה חדשה אחת"
+        const newHeadline = "מנצ'סטר סיטי הביסה 0:4 את צ'לסי במשחק הצמרת";
+        currentFeedStories = [mkStory("cluster-e2e-ref-new", newHeadline, 60_000), ...initialStories];
+        await refreshBtn.click();
+        await page.locator("article h2", { hasText: newHeadline }).waitFor({ state: "visible", timeout: 8000 });
+        await page.waitForFunction(
+          () => {
+            const el = document.querySelector('[role="status"]');
+            return Boolean(el && el.textContent?.includes("נוספה כתבה חדשה אחת"));
+          },
+          { timeout: 8000 }
+        );
+
+        // 3. Offline network error on refresh -> shows error toast cleanly and preserves existing cards
+        forceOffline = true;
+        await refreshBtn.click();
+        await page.waitForFunction(
+          () => {
+            const el = document.querySelector('[role="status"]');
+            return Boolean(el && el.textContent?.includes("לא ניתן להתחבר לשרת כרגע"));
+          },
+          { timeout: 8000 }
+        );
+        assert.equal(await page.locator("article").count(), 3, "Existing stories must remain visible on failed refresh");
+        assert.deepEqual(pageErrors, []);
+      }
+    );
+  });
 });
