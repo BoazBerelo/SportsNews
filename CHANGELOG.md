@@ -2,6 +2,12 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.6.1] - 2026-12-02 (`fix/align-dedupe-threshold-with-live-qa`)
+
+### Fixed
+- **Post-Synthesis Dedupe & Roundup Parity with Live QA (`src/scripts/fetchAndCluster.mjs`)**: Aligned `deduplicateFinalStories()` directly with Live QA Invariant #5 (`overlap >= 4 || (compatibleSub && overlap >= 3 && dice >= 0.45)`), eliminating the `0.45 <= dice < 0.55` failure gap exposed on `refresh-cron.yml` run `46952636827` (`[dice:0.46, ov:3]` Manchester United relegation duplicates), and added post-synthesis `suppressRoundupDuplicateStories()` before `deduplicateFinalStories(..., { preserveSynthesized: true })`.
+- **Engine Regression Coverage (`tests/engine/validators.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests covering `ov === 3 && dice ~0.46` duplicate deduplication and post-synthesis roundup suppression.
+
 ## [0.6.0] - 2026-12-02 (`feat/multi-vertical-sources-and-sync-freshness`)
 
 ### Added & Fixed

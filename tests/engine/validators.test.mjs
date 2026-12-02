@@ -527,6 +527,55 @@ describe("Story Schema Contract & buildStoryObject", () => {
     );
     assert.deepEqual(postSynthDup[0].tldrBullets, ["נקודה מאומתת 1", "נקודה מאומתת 2"]);
 
+    // Regression (run 46952636827): overlap === 3 && dice ~0.46 same-category duplicate cards
+    const dice46Dup = deduplicateFinalStories(
+      [
+        {
+          id: "cluster-manutd-rel-1",
+          category: "uefa-tournaments",
+          articleKind: "single_event",
+          subEventType: "general_news",
+          independentSourceCount: 1,
+          wordCount: 310,
+          pubDateTimestamp: nowTs,
+          headline: 'מנצ\'סטר יונייטד בסכנת ירידה ממשיות בפרמייר ליג',
+          articles: [{ id: "a-bbc-rel", sourceId: "bbc" }],
+        },
+        {
+          id: "cluster-manutd-rel-2",
+          category: "uefa-tournaments",
+          articleKind: "feature_opinion",
+          subEventType: "general_news",
+          independentSourceCount: 1,
+          wordCount: 280,
+          pubDateTimestamp: nowTs - 60000,
+          headline: '"מי לעזאזל היא מנצ\'סטר יונייטד": מועדון הפאר בדרך לירידה?',
+          articles: [{ id: "a-walla-rel", sourceId: "walla" }],
+        },
+      ],
+      { preserveSynthesized: true }
+    );
+    assert.equal(dice46Dup.length, 1);
+    assert.equal(dice46Dup[0].independentSourceCount, 2);
+    assert.equal(dice46Dup[0].headline, "מנצ'סטר יונייטד בסכנת ירידה ממשיות בפרמייר ליג");
+
+    // Regression: post-synthesis roundup colliding with single_event at ov >= 3 && dice >= 0.45
+    const suppressedRoundup = suppressRoundupDuplicateStories([
+      {
+        id: "cluster-single-united",
+        category: "uefa-tournaments",
+        articleKind: "single_event",
+        headline: "מנצ'סטר יונייטד בסכנת ירידה ממשית בפרמייר ליג",
+      },
+      {
+        id: "cluster-roundup-united",
+        category: "uefa-tournaments",
+        articleKind: "roundup_multi_event",
+        headline: "סיכום הפרמייר ליג: מנצ'סטר יונייטד בסכנת ירידה",
+      },
+    ]);
+    assert.deepEqual(suppressedRoundup.map((s) => s.id), ["cluster-single-united"]);
+
     const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
     const missingCheck = validateStoryContract(missingFields);
     assert.equal(missingCheck.valid, false);
