@@ -1571,4 +1571,79 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
     assert.equal(detectEventPhase({ headline: "חי: ארסנל - מנ. סיטי 0:0" }), "live");
     assert.notEqual(detectEventPhase({ headline: "חיפה מתכוננת למשחק הליגה" }), "live");
   });
+
+  it("merges injury-recovery match recaps (Avdija returns from injury + 20pts/15reb) and drops link-digest/promo stubs", () => {
+    const recoveryRecap = {
+      id: "art-ynet-avdija-recovery",
+      sourceId: "ynet",
+      sourceName: "Ynet ספורט",
+      sourceLang: "he",
+      feedHint: "nba",
+      headline: "אבדיה התאושש מהפציעה עם דאבל-דאבל, פורטלנד הפסידה למינסוטה",
+      excerpt: "פורטלנד טרייל בלייזרס נכנעה למינסוטה טימברוולבס.",
+      pubDateTimestamp: NOW - 30 * 60 * 1000,
+      extracted: {
+        sport: "basketball",
+        category: "nba",
+        competitionBadge: "NBA",
+        eventPhase: "final_result",
+        subEventType: detectSubEventType(
+          { headline: "אבדיה התאושש מהפציעה עם דאבל-דאבל, פורטלנד הפסידה למינסוטה" },
+          "final_result"
+        ),
+        entityKeys: ["basketball:men:portland_trail_blazers", "basketball:men:minnesota_timberwolves"],
+        people: ["deni_avdija"],
+        eventFingerprintEn: "deni avdija returns from injury with double double in portland loss to minnesota",
+      },
+    };
+    const boxRecap = {
+      id: "art-sport5-avdija-20",
+      sourceId: "sport5",
+      sourceName: "ספורט 5",
+      sourceLang: "he",
+      feedHint: "nba",
+      headline: "20 נק' ו-15 ריב' לאבדיה בהפסד למינסוטה",
+      excerpt: "פורטלנד נוצחה על ידי מינסוטה למרות משחק גדול של הפורוורד הישראלי.",
+      pubDateTimestamp: NOW - 20 * 60 * 1000,
+      extracted: {
+        sport: "basketball",
+        category: "nba",
+        competitionBadge: "NBA",
+        eventPhase: "final_result",
+        subEventType: "match_coverage",
+        entityKeys: ["basketball:men:portland_trail_blazers", "basketball:men:minnesota_timberwolves"],
+        people: ["deni_avdija"],
+        eventFingerprintEn: "deni avdija 20 points 15 rebounds in blazers loss to minnesota",
+      },
+    };
+
+    assert.equal(recoveryRecap.extracted.subEventType, "match_coverage");
+    const { clusters } = runDeterministicClustering([recoveryRecap, boxRecap]);
+    assert.equal(clusters.length, 1);
+    assert.equal(clusters[0].length, 2);
+
+    assert.equal(isOffTopicOrPromo("https://cfc.example/1", "Tottenham Hotspur News: Links and updates"), true);
+    assert.equal(isOffTopicOrPromo("https://cbs.example/2", "Best Kalshi promo code CBSSPORTS55: Claim $55"), true);
+  });
+
+  it("prevents NBA 'championship' from triggering EFL צ'מפיונשיפ and keeps negated non-violence statements as off_pitch_drama", () => {
+    assert.equal(
+      detectExplicitCompetitionBadge("Doncic eyeing an NBA championship with the Los Angeles Lakers"),
+      "NBA"
+    );
+    assert.equal(
+      validateAndNormalizeCompetitionBadge("צ'מפיונשיפ", "Luka Doncic eyeing a championship with Lakers", "nba"),
+      "NBA"
+    );
+    assert.equal(
+      detectExplicitCompetitionBadge("Leeds climb top of EFL Championship table"),
+      "צ'מפיונשיפ"
+    );
+
+    const policySub = detectSubEventType({
+      headline: 'תתאפשר הכנסת דגלי פלסטין נגד מכבי ת"א',
+      excerpt: "המשטרה בספרד חזרה בה: ''הצגת דגל רשמי אינה מהווה עבירת שנאה או אלימות''",
+    });
+    assert.equal(policySub, "off_pitch_drama");
+  });
 });

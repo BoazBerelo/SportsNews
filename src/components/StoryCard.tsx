@@ -43,6 +43,9 @@ const SOURCE_BADGE_COLORS: Record<string, string> = {
   cartilage: "bg-slate-500/15 text-slate-700 dark:text-slate-200 border-slate-500/30",
   walla: "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30",
   ynet: "bg-pink-500/15 text-pink-700 dark:text-pink-300 border-pink-500/30",
+  eurohoops: "bg-amber-600/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
+  yahoonba: "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30",
+  realgm: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
 };
 
 /**

@@ -215,7 +215,15 @@ export function detectExplicitCompetitionBadge(text = "") {
   if (lower.includes("גביע העולם") || lower.includes("world cup") || lower.includes("מונדיאל")) {
     return "גביע העולם";
   }
-  if (lower.includes("צ'מפיונשיפ") || lower.includes("צ׳מפיונשיפ") || /\bchampionship\b/.test(lower)) {
+  if (
+    lower.includes("צ'מפיונשיפ") ||
+    lower.includes("צ׳מפיונשיפ") ||
+    /\b(?:efl|sky bet)\s+championship\b/.test(lower) ||
+    (/\bchampionship\b/.test(lower) &&
+      /\b(?:efl|promotion|relegation|play-offs|table|fixture|second tier)\b/.test(lower) &&
+      !/\b(nba|wnba|euroleague|eurocup|fiba|ncaa|basketball|world|conference)\b|כדורסל/.test(lower) &&
+      !/\bchampionships\b/.test(lower))
+  ) {
     return "צ'מפיונשיפ";
   }
   if (lower.includes("ליברטדורס") || lower.includes("libertadores")) {
@@ -250,7 +258,11 @@ export function validateAndNormalizeCompetitionBadge(
   category = "global-stories"
 ) {
   const lower = String(text || "").toLowerCase();
-  const explicitBadge = detectExplicitCompetitionBadge(text);
+  const rawExplicitBadge = detectExplicitCompetitionBadge(text);
+  const explicitBadge =
+    rawExplicitBadge === "צ'מפיונשיפ" && ["nba", "euroleague", "israeli-basketball"].includes(category)
+      ? ""
+      : rawExplicitBadge;
   const authoritativeExplicit = [
     "ליגת האלופות",
     "הליגה האירופית",
@@ -282,7 +294,17 @@ export function validateAndNormalizeCompetitionBadge(
     trimmed === "קונפרנס ליג" &&
     !/(?:קונפרנס ליג|conference league)/i.test(lower);
 
-  if (isHallucinatedUcl || isHallucinatedEuropa || isHallucinatedConf || !trimmed) {
+  const isHallucinatedEflChamp =
+    trimmed === "צ'מפיונשיפ" &&
+    ["nba", "euroleague", "israeli-basketball"].includes(category);
+
+  if (
+    isHallucinatedUcl ||
+    isHallucinatedEuropa ||
+    isHallucinatedConf ||
+    isHallucinatedEflChamp ||
+    !trimmed
+  ) {
     if (explicitBadge) return explicitBadge;
     return category === "uefa-tournaments"
       ? "כדורגל אירופי ועולמי"
@@ -455,6 +477,13 @@ export function detectEventPhase(article) {
   return "general";
 }
 
+// WHY: Distinguish returning/recovered players ("התאושש מהפציעה", "חזר מפציעה") in match
+// coverage from actual new injury scares, preventing game recaps from blocking clustering.
+export const INJURY_RECOVERY_RX =
+  /(?:התאושש מהפציעה|התאוששה מהפציעה|חזר מהפציעה|חזר מפציעה|חזרה מפציעה|שב מהפציעה|שב מפציעה|שבה מפציעה|returns? from injury|recovered from injury|back from injury)/i;
+const SEVERE_NEW_INJURY_RX =
+  /(?:חשש לקרע|קרע בשריר|נפצע קשה|פציעה חמורה|muscle tear|hamstring tear|ruled out)/i;
+
 /**
  * Classify fine-grained incident sub-event type so fan violence, injuries, or off-pitch
  * controversy stay in dedicated stories rather than collapsing into match recaps.
@@ -463,20 +492,30 @@ export function detectEventPhase(article) {
  * @returns {"match_coverage"|"fan_violence_incident"|"injury_report"|"off_pitch_drama"|"transfer_contract"|"general_news"}
  */
 export function detectSubEventType(article, eventPhase = "general") {
-  const headAndLead = `${article?.headline || ""} ${String(article?.excerpt || "").slice(0, 140)}`;
+  const headlineOnly = String(article?.headline || "");
+  const headAndLead = `${headlineOnly} ${String(article?.excerpt || "").slice(0, 140)}`;
+  // WHY: Negated statements like "אינה מהווה עבירת שנאה או אלימות" describe legal/police policy,
+  // not actual fan violence, and must stay `off_pitch_drama` to cluster cleanly with sibling outlets.
+  const strippedForViolence = headAndLead.replace(
+    /(?:אינה|אינו|לא|ללא)\s+(?:מהווה|נחשבת?|היתה|נרשמה)[^.!?"'\n]{0,30}אלימות/gi,
+    " "
+  );
 
   if (
     /(?:אבנים|סלעים|אוטובוס|שמשות|רימון|אלימות|מהומה|עימותים בין|התנכלו|קטטה|תקפו|תקיפה|הותקף|הותקפו|תוקפים|נדחף על ידי אוהד|shoved by fan|clashes|riot|attacked)/i.test(
-      headAndLead
+      strippedForViolence
     )
   ) {
     return "fan_violence_incident";
   }
-  if (
+  const hasInjuryCue =
     /(?:חשש לקרע|קרע בשריר|נפצע|פציעה|ייעדר|יעדר|הפציעה של|muscle tear|hamstring|injury blow|ruled out)/i.test(
       headAndLead
-    )
-  ) {
+    );
+  const blockInjurySplit =
+    INJURY_RECOVERY_RX.test(headAndLead) ||
+    (eventPhase === "final_result" && !SEVERE_NEW_INJURY_RX.test(headlineOnly));
+  if (hasInjuryCue && !blockInjurySplit) {
     return "injury_report";
   }
   if (
@@ -663,9 +702,11 @@ export function extractEventDeterministic(article) {
 
   // Classify sport purely from explicit feed hints or generic sport/league keywords (never cities/people)
   let sport = "football";
-  const hasEuroleagueCues = ["יורוליג", "euroleague", "יורוקאפ", "eurocup"].some((t) =>
-    matchesTermSafely(fullText, t)
-  );
+  const hasEuroleagueCues =
+    article.feedHint === "euroleague" ||
+    ["יורוליג", "euroleague", "יורוקאפ", "eurocup"].some((t) =>
+      matchesTermSafely(fullText, t)
+    );
   const hasIsraeliBballCues = [
     "ליגת ווינר סל",
     "ווינר סל",
@@ -685,7 +726,7 @@ export function extractEventDeterministic(article) {
 
   const isNba = hasExplicitNbaCues && !hasEuroleagueCues && !(hasIsraeliBballCues && !matchesTermSafely(headAndExcerpt, "nba"));
   const isEuroleague = hasEuroleagueCues;
-  const isIsraeliBball = !isNba && !isEuroleague && hasIsraeliBballCues;
+  const isIsraeliBball = !isNba && !isEuroleague && (hasIsraeliBballCues || article.feedHint === "basketball");
   const isGenericBasketball =
     !isNba &&
     !isEuroleague &&

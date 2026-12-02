@@ -43,6 +43,7 @@ import {
 } from "./engine/validators.mjs";
 import {
   VALID_ARTICLE_KINDS,
+  INJURY_RECOVERY_RX,
   detectEventPhase,
   extractEventDeterministic,
   extractArticleEventsWithGemini,
@@ -93,7 +94,7 @@ const GEMINI_API_KEY = loadLocalEnvKey("GEMINI_API_KEY");
 const GEMINI_MODEL_CASCADE = DEFAULT_GEMINI_MODELS;
 
 const SCHEMA_VERSION = 14;
-const EXTRACTION_VERSION = 12;
+const EXTRACTION_VERSION = 13;
 const RAW_RETENTION_MS = 4 * 24 * 60 * 60 * 1000;
 
 const app = initializeApp(firebaseConfig);
@@ -199,7 +200,10 @@ async function fetchWithTimeout(url, timeoutMs = 8500, isRss = false) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const headers = isRss
-      ? { "User-Agent": RSS_USER_AGENT }
+      ? {
+          "User-Agent": RSS_USER_AGENT,
+          Accept: "application/rss+xml, application/xml, text/xml, */*",
+        }
       : {
           "User-Agent": BROWSER_USER_AGENT,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -808,9 +812,10 @@ export function suppressRoundupDuplicateStories(stories) {
  * that escaped pairwise verification, as well as cross-category scoreline duplicates).
  * WHY: Guarantees zero duplicate headline cards reach Firestore, CDN feeds, or Live QA.
  * @param {object[]} stories
+ * @param {{ preserveSynthesized?: boolean }} [options={}]
  * @returns {object[]}
  */
-export function deduplicateFinalStories(stories) {
+export function deduplicateFinalStories(stories, { preserveSynthesized = false } = {}) {
   if (!Array.isArray(stories) || stories.length <= 1) return Array.isArray(stories) ? stories : [];
 
   const isRoundupStory = (s) =>
@@ -837,10 +842,15 @@ export function deduplicateFinalStories(stories) {
       const dice = tokA.size + tokB.size > 0 ? (2 * overlap) / (tokA.size + tokB.size) : 0;
 
       const sameCat = stA.category === stB.category;
-      const sameSub = (stA.subEventType || "general_news") === (stB.subEventType || "general_news");
+      const subA = stA.subEventType || "general_news";
+      const subB = stB.subEventType || "general_news";
+      const incidentPair =
+        (subA === "fan_violence_incident" || subA === "off_pitch_drama") &&
+        (subB === "fan_violence_incident" || subB === "off_pitch_drama");
+      const compatibleSub = subA === subB || incidentPair;
 
       const isSameCatDup =
-        sameCat && ((sameSub && (overlap >= 4 || (overlap >= 3 && dice >= 0.55))) || (overlap >= 4 && dice >= 0.75));
+        sameCat && ((compatibleSub && (overlap >= 4 || (overlap >= 3 && dice >= 0.55))) || (overlap >= 4 && dice >= 0.50));
       const isCrossCatDup = !sameCat && overlap >= 4 && dice >= 0.65;
       if (!isSameCatDup && !isCrossCatDup) continue;
 
@@ -855,7 +865,16 @@ export function deduplicateFinalStories(stories) {
         loseArts.length > 0 &&
         canArticlesPotentiallyMerge(winArts[0], loseArts[0])
       ) {
-        winnerSlot.st = buildStoryObject([...winArts, ...loseArts]);
+        const merged = buildStoryObject([...winArts, ...loseArts]);
+        if (preserveSynthesized) {
+          const prevWinner = winnerSlot.st;
+          if (/[\u0590-\u05ff]/.test(prevWinner.headline || "")) merged.headline = prevWinner.headline;
+          if (/[\u0590-\u05ff]/.test(prevWinner.summary || "")) merged.summary = prevWinner.summary;
+          if (Array.isArray(prevWinner.tldrBullets) && prevWinner.tldrBullets.length > 0) {
+            merged.tldrBullets = prevWinner.tldrBullets;
+          }
+        }
+        winnerSlot.st = merged;
       }
       loserSlot.removed = true;
       if (!aWins && winnerSlot === working[j]) {
@@ -1038,13 +1057,20 @@ export async function run() {
           return [];
         }
         const xml = await res.text();
-        if (!xml || xml.length < 100) return [];
+        if (!xml || xml.length < 100) {
+          console.warn(`  Feed empty/blocked for ${feed.sourceName} (${feed.feedHint})`);
+          return [];
+        }
 
         const parsed = parser.parse(xml);
         const rssItems = parsed?.rss?.channel?.item;
         const atomEntries = parsed?.feed?.entry;
         const rawList = rssItems || atomEntries || [];
         const list = Array.isArray(rawList) ? rawList : [rawList];
+        if (list.length === 0) {
+          console.warn(`  Feed empty/blocked for ${feed.sourceName} (${feed.feedHint})`);
+          return [];
+        }
 
         const feedItems = [];
         for (const item of list) {
@@ -1087,7 +1113,11 @@ export async function run() {
             rssTs,
           });
         }
-        console.log(`  ✓ ${feedItems.length} items from ${feed.sourceName} (${feed.feedHint})`);
+        if (feedItems.length === 0) {
+          console.warn(`  Feed empty/blocked for ${feed.sourceName} (${feed.feedHint})`);
+        } else {
+          console.log(`  ✓ ${feedItems.length} items from ${feed.sourceName} (${feed.feedHint})`);
+        }
         return feedItems;
       } catch (err) {
         console.warn(`Feed error (${feed.sourceName}):`, err.message);
@@ -1097,8 +1127,8 @@ export async function run() {
   );
 
   const [oneScraped, sport5Scraped] = await Promise.all([
-    fetchOneArticles(new Set(), 12),
-    fetchSport5Articles(new Set(), 10),
+    fetchOneArticles(new Set(), 16),
+    fetchSport5Articles(new Set(), 16),
   ]);
 
   const orderedSources = [
@@ -1346,8 +1376,14 @@ export async function run() {
         art.eventPhase = aiExt.eventPhase;
       }
       const detSub = art.subEventType || "general_news";
+      const isRecoveryRecap =
+        detSub === "match_coverage" &&
+        INJURY_RECOVERY_RX.test(`${art.headline || ""} ${String(art.excerpt || "").slice(0, 140)}`);
       if (detSub !== "general_news" && detSub !== "match_coverage") {
         art.subEventType = detSub;
+      } else if (isRecoveryRecap && aiExt.subEventType === "injury_report") {
+        // WHY: Returning-from-injury match recaps must stay `match_coverage` even if Stage A LLM sees injury words.
+        art.subEventType = "match_coverage";
       } else if (aiExt.subEventType) {
         art.subEventType = aiExt.subEventType;
       }
@@ -1463,7 +1499,7 @@ export async function run() {
 
   // 6. League-Agnostic Universal Story Gravity Ranking + Diversity Cap
   const rankedStories = applyDiversityCap(builtStories, { topN: 10, maxPerCategory: 3, now });
-  const curatedStories = rankedStories.slice(0, 45);
+  const curatedStories = rankedStories.slice(0, 60);
 
   // Load existing Firestore stories early so shouldRefreshSynthesis avoids redundant AI calls
   let existingStories = { docs: [] };
@@ -1534,9 +1570,11 @@ export async function run() {
     validFinalStories.push(st);
   }
 
+  const finalOutputStories = deduplicateFinalStories(validFinalStories, { preserveSynthesized: true });
+
   console.log(
-    `\nFinal Curated: ${validFinalStories.length} stories (multi-source: ${
-      validFinalStories.filter((s) => s.articles.length > 1).length
+    `\nFinal Curated: ${finalOutputStories.length} stories (multi-source: ${
+      finalOutputStories.filter((s) => s.articles.length > 1).length
     }, synthesized: ${storiesToSynthesize.length}, repaired Hebrew: ${repairedCount}).`
   );
 
@@ -1546,7 +1584,7 @@ export async function run() {
 
   const deleteRefs = planFirestoreSyncDeletes(
     existingStories.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() })),
-    validFinalStories,
+    finalOutputStories,
     { schemaVersion: SCHEMA_VERSION, now }
   );
   for (const ref of deleteRefs) {
@@ -1554,8 +1592,8 @@ export async function run() {
   }
   const purgedCount = deleteRefs.length;
 
-  for (let i = 0; i < validFinalStories.length; i++) {
-    const story = validFinalStories[i];
+  for (let i = 0; i < finalOutputStories.length; i++) {
+    const story = finalOutputStories[i];
     batchOps.push({
       type: "set",
       ref: doc(db, "stories", story.id),
@@ -1567,11 +1605,27 @@ export async function run() {
     });
   }
 
+  if (finalOutputStories.length > 0) {
+    // WHY: Record authoritative backend crawl timestamp in `meta/sync` so the client UI can honestly
+    // distinguish an up-to-date backend sync from a stalled GitHub Actions cron schedule.
+    batchOps.push({
+      type: "set",
+      ref: doc(db, "meta", "sync"),
+      data: {
+        lastSyncedAt: now,
+        storyCount: finalOutputStories.length,
+        multiSourceCount: finalOutputStories.filter((s) => s.articles.length > 1).length,
+        categoriesPresent: [...new Set(finalOutputStories.map((s) => s.category))],
+        schemaVersion: SCHEMA_VERSION,
+      },
+    });
+  }
+
   await commitBatchOps(db, batchOps, 30000);
-  writeCdnFeeds(validFinalStories);
+  writeCdnFeeds(finalOutputStories);
 
   console.log(`Purged ${purgedCount} expired/legacy docs.`);
-  for (const story of validFinalStories) {
+  for (const story of finalOutputStories) {
     console.log(
       `✓ Saved [g:${story.gravityScore}] [${story.categoryLabel}] [${story.competitionBadge}] [${story.articleKind}] "${story.headline.slice(0, 44)}..." (${story.independentSourceCount} indep/${story.articles.length} arts)`
     );

@@ -21,10 +21,10 @@ export function computeStoryGravity(story, now = Date.now()) {
       ? story.independentSourceCount
       : new Set(articles.map((a) => a.sourceId)).size;
 
-  // 1. Source consensus (logarithmic diminishing return above 4 so mega-stories don't freeze forever)
+  // 1. Source consensus (diminishing return above 5 so fresh single/dual-source news still breaks through)
   let score = 0;
   if (independentCount > 1) {
-    score += 220 + Math.min(independentCount, 6) * 140;
+    score += 160 + Math.min(independentCount, 5) * 95;
   }
 
   // 2. Editorial source tier signal
@@ -44,10 +44,16 @@ export function computeStoryGravity(story, now = Date.now()) {
     score += 55;
   }
 
-  // 5. Recency decay so fresh breaking consensus rises above yesterday's clusters
+  // 5. Real-time freshness boost + sharper breaking decay so yesterday's clusters never pin over new games
   const pubTs = story.pubDateTimestamp || now;
   const ageHours = Math.max(0, (now - pubTs) / 3600000);
-  score -= ageHours * 12;
+  if (story.storyType !== "story") {
+    if (ageHours <= 1.5) score += 120;
+    else if (ageHours <= 3) score += 60;
+    score -= ageHours * 38;
+  } else {
+    score -= ageHours * 10;
+  }
 
   return Math.round(score);
 }

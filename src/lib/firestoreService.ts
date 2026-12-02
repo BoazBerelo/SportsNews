@@ -1,6 +1,8 @@
 import {
   collection,
+  doc,
   getDocs,
+  getDocFromServer,
   getDocsFromServer,
   query,
   orderBy,
@@ -17,7 +19,11 @@ export interface RefreshFeedResult {
   stories: Story[];
   source: "firestore" | "cdn" | "offline";
   ok: boolean;
+  lastSyncedAt?: number | null;
 }
+
+const SYNC_META_COLLECTION = "meta";
+const SYNC_META_DOC_ID = "sync";
 
 const STORIES_COLLECTION = "stories";
 const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
@@ -121,7 +127,7 @@ async function fetchCdnFeedInternal(
   category: string = "all",
   timeoutMs: number = 4000,
   bustCache: boolean = false
-): Promise<{ stories: Story[]; ok: boolean }> {
+): Promise<{ stories: Story[]; generatedAt: number | null; ok: boolean }> {
   const safeCat = encodeURIComponent(category || "all");
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -132,18 +138,38 @@ async function fetchCdnFeedInternal(
       cache: bustCache ? "no-store" : "no-cache",
       signal: ctrl.signal,
     });
-    if (!res.ok) return { stories: [], ok: false };
+    if (!res.ok) return { stories: [], generatedAt: null, ok: false };
     const payload = await res.json();
     const list = Array.isArray(payload?.stories) ? payload.stories : [];
     const normalized = list.map((item: DocumentData) =>
       normalizeStoryRecord(String(item.id || ""), item)
     );
-    return { stories: filterAndDedupeStories(normalized), ok: true };
+    const rawGen = payload?.generatedAt;
+    const genMs =
+      typeof rawGen === "number"
+        ? rawGen
+        : typeof rawGen === "string"
+        ? new Date(rawGen).getTime()
+        : NaN;
+    const generatedAt = Number.isFinite(genMs) && genMs > 0 ? genMs : null;
+    return { stories: filterAndDedupeStories(normalized), generatedAt, ok: true };
   } catch {
-    return { stories: [], ok: false };
+    return { stories: [], generatedAt: null, ok: false };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Fetch static CDN JSON feed snapshot (`/feeds/{category}.json`) along with its `generatedAt`
+ * snapshot timestamp for honest sync-freshness rendering on initial hydration.
+ */
+export async function getStoriesFromCdnFeedWithMeta(
+  category: string = "all",
+  timeoutMs: number = 4000,
+  bustCache: boolean = false
+): Promise<{ stories: Story[]; generatedAt: number | null; ok: boolean }> {
+  return fetchCdnFeedInternal(category, timeoutMs, bustCache);
 }
 
 /**
@@ -163,22 +189,35 @@ export async function getStoriesFromCdnFeed(
 }
 
 /**
- * Force an authoritative server refresh bypassing local Firestore persistence cache (`getDocsFromServer`)
- * and falling back to a cache-busted CDN JSON fetch if Firestore is unreachable or times out.
+ * Force an authoritative server refresh bypassing local Firestore persistence cache (`getDocsFromServer` +
+ * `meta/sync.lastSyncedAt`) and falling back to a cache-busted CDN JSON fetch if Firestore is unreachable.
  * WHY: `getDocs()` can return stale/unchanged local cache while `onSnapshot` is mounted, making
  * manual refresh look unresponsive; forcing server retrieval + CDN bust ensures real network sync.
  * @param timeoutMs - Max wait in ms for `getDocsFromServer` before falling back cleanly.
- * @returns Structured `RefreshFeedResult` with `stories`, `source`, and `ok`.
+ * @returns Structured `RefreshFeedResult` with `stories`, `source`, `ok`, and `lastSyncedAt`.
  */
 export async function refreshStoriesFromServer(
   timeoutMs: number = 3500
 ): Promise<RefreshFeedResult> {
   const storiesRef = collection(db, STORIES_COLLECTION);
   const q = query(storiesRef, orderBy("createdAt", "desc"));
+  const metaRef = doc(db, SYNC_META_COLLECTION, SYNC_META_DOC_ID);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const serverAttempt = getDocsFromServer(q)
-    .then((snap) => ({ ok: true as const, empty: snap.empty, stories: snap.empty ? [] : mapSnapshotToFreshStories(snap) }))
+  const serverAttempt = Promise.all([
+    getDocsFromServer(q),
+    getDocFromServer(metaRef).catch(() => null),
+  ])
+    .then(([snap, metaSnap]) => {
+      const rawSync = metaSnap?.exists?.() ? metaSnap.data()?.lastSyncedAt : null;
+      const lastSyncedAt = typeof rawSync === "number" && Number.isFinite(rawSync) ? rawSync : null;
+      return {
+        ok: true as const,
+        empty: snap.empty,
+        stories: snap.empty ? [] : mapSnapshotToFreshStories(snap),
+        lastSyncedAt,
+      };
+    })
     .catch(() => null)
     .finally(() => {
       if (timer) clearTimeout(timer);
@@ -190,19 +229,58 @@ export async function refreshStoriesFromServer(
 
   const fsResult = await Promise.race([serverAttempt, timeoutAttempt]);
   if (fsResult && fsResult.ok && fsResult.stories.length > 0) {
-    return { stories: fsResult.stories, source: "firestore", ok: true };
+    return {
+      stories: fsResult.stories,
+      source: "firestore",
+      ok: true,
+      lastSyncedAt: fsResult.lastSyncedAt,
+    };
   }
 
   const cdnRes = await fetchCdnFeedInternal("all", Math.min(timeoutMs, 4000), true);
   if (cdnRes.ok && cdnRes.stories.length > 0) {
-    return { stories: cdnRes.stories, source: "cdn", ok: true };
+    return {
+      stories: cdnRes.stories,
+      source: "cdn",
+      ok: true,
+      lastSyncedAt: fsResult?.lastSyncedAt ?? cdnRes.generatedAt,
+    };
   }
 
   if (fsResult && fsResult.ok) {
-    return { stories: [], source: "firestore", ok: true };
+    return {
+      stories: [],
+      source: "firestore",
+      ok: true,
+      lastSyncedAt: fsResult.lastSyncedAt,
+    };
   }
 
-  return { stories: [], source: "offline", ok: false };
+  return { stories: [], source: "offline", ok: false, lastSyncedAt: null };
+}
+
+/**
+ * Subscribe to `meta/sync` so the header reports the real backend crawl timestamp (`lastSyncedAt`)
+ * rather than conflating client polling with fresh sports ingestion.
+ * @param callback - Invoked with epoch ms of latest backend sync, or `null`.
+ * @returns Unsubscribe cleanup function.
+ */
+export function subscribeToSyncMeta(callback: (lastSyncedAt: number | null) => void) {
+  try {
+    const metaRef = doc(db, SYNC_META_COLLECTION, SYNC_META_DOC_ID);
+    return onSnapshot(
+      metaRef,
+      (snap) => {
+        const ts = snap.exists() ? snap.data()?.lastSyncedAt : null;
+        callback(typeof ts === "number" && Number.isFinite(ts) ? ts : null);
+      },
+      () => {
+        // Non-fatal if meta/sync does not exist yet
+      }
+    );
+  } catch {
+    return () => {};
+  }
 }
 
 /**
