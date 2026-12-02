@@ -21,7 +21,7 @@ export const CATEGORY_LABELS = {
  * preserve team-specific context hints cleanly.
  */
 export const SOURCES_REGISTRY = [
-  // Layer 1: Dedicated Club Beat Sources (Tottenham Hotspur)
+  // Layer 1: Dedicated Club Beat Sources (Tottenham Hotspur — balanced 3 reliable Tier 1 feeds)
   {
     sourceId: "bbc",
     sourceName: "BBC Sport",
@@ -32,19 +32,7 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "tottenham",
     url: "https://feeds.bbci.co.uk/sport/football/teams/tottenham-hotspur/rss.xml",
-    limit: 8,
-  },
-  {
-    sourceId: "guardian",
-    sourceName: "The Guardian",
-    sourceLang: "en",
-    isInternational: true,
-    tier: "tier1",
-    isPaywalled: false,
-    layer: 1,
-    feedHint: "tottenham",
-    url: "https://www.theguardian.com/football/tottenham-hotspur/rss",
-    limit: 8,
+    limit: 6,
   },
   {
     sourceId: "skysports",
@@ -56,18 +44,6 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "tottenham",
     url: "https://www.skysports.com/rss/11675",
-    limit: 8,
-  },
-  {
-    sourceId: "cartilage",
-    sourceName: "Cartilage Free Captain",
-    sourceLang: "en",
-    isInternational: true,
-    tier: "opinion",
-    isPaywalled: false,
-    layer: 1,
-    feedHint: "tottenham",
-    url: "https://cartilagefreecaptain.sbnation.com/rss/current.xml",
     limit: 6,
   },
   {
@@ -80,10 +56,10 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "tottenham",
     url: "https://www.football.london/tottenham-hotspur-fc/?service=rss",
-    limit: 8,
+    limit: 6,
   },
 
-  // Layer 1: Israeli Core Feeds
+  // Layer 1: Israeli Core Feeds (General, Domestic Football, Israeli Basketball & NBA/World sub-feeds)
   {
     sourceId: "walla",
     sourceName: "וואלה! ספורט",
@@ -94,7 +70,19 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "general",
     url: "https://rss.walla.co.il/feed/156",
-    limit: 15,
+    limit: 14,
+  },
+  {
+    sourceId: "walla",
+    sourceName: "וואלה! ספורט",
+    sourceLang: "he",
+    isInternational: false,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "general",
+    url: "https://rss.walla.co.il/feed/157",
+    limit: 14,
   },
   {
     sourceId: "ynet",
@@ -106,22 +94,98 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "general",
     url: "https://www.ynet.co.il/Integration/StoryRss3.xml",
-    limit: 15,
+    limit: 20,
+  },
+  {
+    sourceId: "walla",
+    sourceName: "וואלה! ספורט",
+    sourceLang: "he",
+    isInternational: false,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "basketball",
+    url: "https://rss.walla.co.il/feed/151",
+    limit: 14,
+  },
+  {
+    sourceId: "walla",
+    sourceName: "וואלה! ספורט",
+    sourceLang: "he",
+    isInternational: false,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "nba",
+    url: "https://rss.walla.co.il/feed/175",
+    limit: 12,
+  },
+  {
+    sourceId: "walla",
+    sourceName: "וואלה! ספורט",
+    sourceLang: "he",
+    isInternational: false,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "football",
+    url: "https://rss.walla.co.il/feed/316",
+    limit: 14,
   },
 
-  // Layer 1: European / World Football & NBA
+  // Layer 1: Euroleague & European Basketball
   {
-    sourceId: "guardian",
-    sourceName: "The Guardian",
+    sourceId: "eurohoops",
+    sourceName: "Eurohoops",
     sourceLang: "en",
     isInternational: true,
     tier: "tier1",
     isPaywalled: false,
     layer: 1,
-    feedHint: "football",
-    url: "https://www.theguardian.com/football/rss",
-    limit: 12,
+    feedHint: "euroleague",
+    url: "https://www.eurohoops.net/en/feed/",
+    limit: 10,
   },
+
+  // Layer 1: NBA Multi-Source Feeds
+  {
+    sourceId: "yahoonba",
+    sourceName: "Yahoo NBA",
+    sourceLang: "en",
+    isInternational: true,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "nba",
+    url: "https://sports.yahoo.com/nba/rss/",
+    limit: 10,
+  },
+  {
+    sourceId: "realgm",
+    sourceName: "RealGM NBA",
+    sourceLang: "en",
+    isInternational: true,
+    tier: "tier2",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "nba",
+    url: "https://basketball.realgm.com/rss/wiretap/0/0.xml",
+    limit: 8,
+  },
+  {
+    sourceId: "espn",
+    sourceName: "ESPN NBA",
+    sourceLang: "en",
+    isInternational: true,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "nba",
+    url: "https://www.espn.com/espn/rss/nba/news",
+    limit: 8,
+  },
+
+  // Layer 1: European / World Football
   {
     sourceId: "bbc",
     sourceName: "BBC Sport",
@@ -132,6 +196,30 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "football",
     url: "https://feeds.bbci.co.uk/sport/football/rss.xml",
+    limit: 10,
+  },
+  {
+    sourceId: "bbc",
+    sourceName: "BBC Sport",
+    sourceLang: "en",
+    isInternational: true,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "football",
+    url: "https://feeds.bbci.co.uk/sport/football/european/rss.xml",
+    limit: 10,
+  },
+  {
+    sourceId: "marca",
+    sourceName: "Marca",
+    sourceLang: "en",
+    isInternational: true,
+    tier: "tier1",
+    isPaywalled: false,
+    layer: 1,
+    feedHint: "football",
+    url: "https://e00-marca.uecdn.es/rss/en/football.xml",
     limit: 10,
   },
   {
@@ -156,18 +244,6 @@ export const SOURCES_REGISTRY = [
     layer: 1,
     feedHint: "football",
     url: "https://www.espn.com/espn/rss/soccer/news",
-    limit: 10,
-  },
-  {
-    sourceId: "espn",
-    sourceName: "ESPN NBA",
-    sourceLang: "en",
-    isInternational: true,
-    tier: "tier1",
-    isPaywalled: false,
-    layer: 1,
-    feedHint: "nba",
-    url: "https://www.espn.com/espn/rss/nba/news",
     limit: 8,
   },
 ];
@@ -198,7 +274,7 @@ export const SCRAPER_SOURCES = {
   },
 };
 
-/** Metadata lookup table including subscription/paywall outlets such as The Athletic. */
+/** Metadata lookup table including subscription/legacy outlets such as The Athletic, Guardian, and Cartilage. */
 const EXTRA_SOURCE_META = {
   theathletic: {
     sourceId: "theathletic",
@@ -207,11 +283,25 @@ const EXTRA_SOURCE_META = {
     tier: "tier1",
     isPaywalled: true,
   },
+  guardian: {
+    sourceId: "guardian",
+    sourceName: "The Guardian",
+    sourceLang: "en",
+    tier: "tier1",
+    isPaywalled: false,
+  },
+  cartilage: {
+    sourceId: "cartilage",
+    sourceName: "Cartilage Free Captain",
+    sourceLang: "en",
+    tier: "opinion",
+    isPaywalled: false,
+  },
   marca: {
     sourceId: "marca",
     sourceName: "Marca",
-    sourceLang: "es",
-    tier: "tier2",
+    sourceLang: "en",
+    tier: "tier1",
     isPaywalled: false,
   },
 };

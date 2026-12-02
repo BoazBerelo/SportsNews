@@ -2,6 +2,15 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.6.0] - 2026-12-02 (`feat/multi-vertical-sources-and-sync-freshness`)
+
+### Added & Fixed
+- **Cloud-Verified Multi-Vertical Sources (`src/scripts/engine/sourcesRegistry.mjs`, `src/scripts/fetchAndCluster.mjs`, `src/scripts/engine/validators.mjs`)**: Removed `The Guardian` (`HTTP 403` on GitHub Actions Azure IPs) and low-signal `Cartilage Free Captain` digests; added cloud-verified `Walla Football` (`feed/157`), `Walla Basketball` (`feed/151`), `Walla NBA` (`feed/175`), `Walla World Football` (`feed/316`), `Eurohoops`, `Yahoo NBA`, `RealGM NBA`, `BBC European Football`, and `Marca` English football feeds; raised `Ynet` (`20`), `ONE` (`16`), and `Sport5` (`16`) fetch limits and curated pool (`45 -> 60`); filtered link-digest and promo stubs in `isOffTopicOrPromo()` and added explicit logging when RSS feeds return blocked/empty payloads.
+- **Injury-Recovery Merging & Real-Time Freshness Ranking (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/rankingEngine.mjs`)**: Prevented `detectSubEventType()` from splitting injury-recovery match recaps (e.g. `"אבדיה התאושש מהפציעה"` + `"20 נק' ו-15 ריב' לאבדיה"`) into separate cards, routed `euroleague`/`basketball` `feedHint`s cleanly, and sharpened `computeStoryGravity()` breaking-news recency decay (`38/hr` + `<= 1.5h` / `<= 3h` freshness boosts) so fresh games displace yesterday's clusters.
+- **Honest Backend Sync Transparency (`meta/sync` + `src/lib/storyFilters.ts`, `src/lib/firestoreService.ts`, `src/components/Header.tsx`, `src/app/page.tsx`)**: Persisted `meta/sync.lastSyncedAt` in Firestore on every healthy engine run, subscribed via `subscribeToSyncMeta()` / `getDocFromServer(meta/sync)`, added `formatHeaderSyncStatus()`, and surfaced an amber `"סנכרון מושהה"` / `"אין סריקה חדשה עדיין"` warning whenever backend crawl age exceeds 60 minutes.
+- **15-Minute External Cron Readiness (`.github/workflows/refresh-cron.yml`, `docs/EXTERNAL_CRON_SETUP.md`)**: Added non-cancelling `concurrency` group to prevent overlapping dispatches and documented exact `cron-job.org` / Cloudflare Worker `workflow_dispatch` setup so refreshes run reliably every 15 minutes 24/7.
+- **QA & Docs (`tests/engine/golden.test.mjs`, `tests/engine/validators.test.mjs`, `tests/ui/ui.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests for injury-recovery merging, digest/promo blocking, freshness ranking curve, `formatHeaderSyncStatus()`, and stale backend `summarizeFeedRefresh()`.
+
 ## [0.5.8] - 2026-12-01 (`fix/hebrew-event-phase-boundaries`)
 
 ### Fixed

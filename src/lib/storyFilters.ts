@@ -11,8 +11,17 @@ export const MAX_STORY_AGE_MS = 72 * 3600 * 1000;
 /** Maximum permitted age for in-progress live match tickers on the client (2.5 hours). */
 export const MAX_LIVE_TICKER_AGE_MS = 2.5 * 3600 * 1000;
 
+/** Threshold (60 minutes) beyond which backend crawl sync is flagged stale in the header. */
+export const MAX_FRESH_ENGINE_SYNC_AGE_MS = 60 * 60 * 1000;
+
 /** Supported bottom-tab views in the SportPulse main feed (defaults to `breaking`). */
 export type FeedTab = "breaking" | "stories" | "saved";
+
+/** Structured header sync status indicator (`text` + `isStale` amber/emerald signal). */
+export interface HeaderSyncStatus {
+  text: string;
+  isStale: boolean;
+}
 
 /** Structured summary returned after a manual feed refresh attempt. */
 export interface RefreshSummary {
@@ -34,20 +43,75 @@ function formatLocalClockTime(tsMs: number): string {
 }
 
 /**
- * Summarize what changed after a manual refresh (new stories, updated clusters, up-to-date, or offline).
- * WHY: Makes manual refresh behavior explicit so users know immediately whether fresh articles arrived
- * or whether the feed was already synchronized in real time.
+ * Compute honest header sync status from authoritative backend `meta/sync.lastSyncedAt` (or CDN
+ * snapshot timestamp) and newest story timestamp, preventing false "מסונכרן" claims during outages.
+ * WHY: A client polling Firestore when the GitHub cron has stalled for hours must surface how old
+ * the backend crawl actually is instead of reporting a misleading live sync badge.
+ */
+export function formatHeaderSyncStatus({
+  engineSyncedAt = null,
+  newestStoryTs = 0,
+  lastCheckedAt = null,
+  nowTs = null,
+  isRefreshing = false,
+  fallbackText = "עודכן עכשיו",
+}: {
+  engineSyncedAt?: number | null;
+  newestStoryTs?: number;
+  lastCheckedAt?: number | null;
+  nowTs?: number | null;
+  isRefreshing?: boolean;
+  fallbackText?: string;
+}): HeaderSyncStatus {
+  if (isRefreshing) {
+    return { text: "בודק עדכונים...", isStale: false };
+  }
+
+  const effectiveSyncedAt =
+    typeof engineSyncedAt === "number" && engineSyncedAt > 0
+      ? engineSyncedAt
+      : newestStoryTs > 0
+      ? newestStoryTs
+      : null;
+
+  const isStale = Boolean(
+    effectiveSyncedAt &&
+      nowTs !== null &&
+      nowTs - effectiveSyncedAt > MAX_FRESH_ENGINE_SYNC_AGE_MS
+  );
+
+  if (!isStale && lastCheckedAt !== null && nowTs !== null && nowTs - lastCheckedAt < 60_000) {
+    return { text: "נבדק עכשיו · מסונכרן", isStale: false };
+  }
+
+  if (nowTs === null || !effectiveSyncedAt) {
+    return { text: fallbackText, isStale: false };
+  }
+
+  const rel = formatRelativeHebrewTime(effectiveSyncedAt, fallbackText, nowTs);
+  return {
+    text: rel === "עכשיו" ? "עודכן עכשיו מסונכרן" : `עודכן ${rel}`,
+    isStale,
+  };
+}
+
+/**
+ * Summarize what changed after a manual refresh (new stories, updated clusters, up-to-date, stale backend, or offline).
+ * WHY: Makes manual refresh behavior explicit so users know immediately whether fresh articles arrived,
+ * or if no new backend crawl occurred recently (>60m) rather than claiming "הפיד כבר מעודכן".
  * @param previousStories - Stories currently displayed prior to the refresh request.
  * @param nextStories - Fresh stories received from the server/CDN.
  * @param ok - True when at least one authoritative server/CDN response succeeded.
  * @param checkedAtMs - Completion timestamp in epoch ms.
+ * @param engineSyncedAt - Authoritative backend sync timestamp (`meta/sync.lastSyncedAt` or CDN `generatedAt`).
  * @returns Structured RefreshSummary for the UI feedback toast.
  */
 export function summarizeFeedRefresh(
   previousStories: Story[],
   nextStories: Story[],
   ok: boolean,
-  checkedAtMs: number = Date.now()
+  checkedAtMs: number = Date.now(),
+  engineSyncedAt: number | null = null
 ): RefreshSummary {
   if (!ok) {
     return {
@@ -107,6 +171,20 @@ export function summarizeFeedRefresh(
         updatedCount === 1
           ? `עודכנה כתבה אחת · נבדק ב־${timeLabel}`
           : `עודכנו ${updatedCount} כתבות · נבדק ב־${timeLabel}`,
+    };
+  }
+
+  if (
+    typeof engineSyncedAt === "number" &&
+    engineSyncedAt > 0 &&
+    checkedAtMs - engineSyncedAt > MAX_FRESH_ENGINE_SYNC_AGE_MS
+  ) {
+    const staleRel = formatRelativeHebrewTime(engineSyncedAt, "", checkedAtMs);
+    return {
+      newCount: 0,
+      updatedCount: 0,
+      tone: "neutral",
+      message: `אין סריקה חדשה עדיין · סריקה אחרונה ${staleRel}`,
     };
   }
 

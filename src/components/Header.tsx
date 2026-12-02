@@ -7,6 +7,8 @@ import { ThemeMode } from "@/lib/personalization";
 interface HeaderProps {
   /** Relative status text shown under the SportPulse brand. */
   lastUpdatedText: string;
+  /** True when the backend crawl is older than 60 minutes (renders amber status dot). */
+  isSyncStale?: boolean;
   /** True while manual feed refresh is in flight. */
   isRefreshing: boolean;
   /** Manual refresh handler. */
@@ -27,6 +29,7 @@ interface HeaderProps {
  */
 export const Header: React.FC<HeaderProps> = ({
   lastUpdatedText,
+  isSyncStale = false,
   isRefreshing,
   onRefresh,
   theme,
@@ -54,8 +57,13 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1.5">
-              <span>איחוד ספורט חי</span>
-              <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              <span>{isSyncStale ? "סנכרון מושהה" : "איחוד ספורט חי"}</span>
+              <span
+                data-sync-stale={isSyncStale ? "true" : "false"}
+                className={`inline-block w-1.5 h-1.5 rounded-full ${
+                  isSyncStale ? "bg-amber-400" : "bg-emerald-500 animate-pulse"
+                }`}
+              />
               <span>{lastUpdatedText}</span>
             </p>
           </div>

@@ -141,6 +141,30 @@ describe("Universal Story Gravity & Anti-Monoculture Diversity Cap", () => {
     assert.ok(
       computeStoryGravity(consensusIsraeliBball, now) > computeStoryGravity(singleUefa, now)
     );
+
+    const freshSingleBreaking = {
+      id: "cluster-fresh-15m",
+      category: "nba",
+      storyType: "breaking",
+      pubDateTimestamp: now - 15 * 60 * 1000,
+      independentSourceCount: 1,
+      articles: [{ sourceId: "sport5", sourceLang: "he", sourceTier: "tier1" }],
+    };
+    const staleDualBreaking = {
+      id: "cluster-stale-10h",
+      category: "israeli-football",
+      storyType: "breaking",
+      pubDateTimestamp: now - 10 * 3600 * 1000,
+      independentSourceCount: 2,
+      articles: [
+        { sourceId: "one", sourceLang: "he", sourceTier: "tier1" },
+        { sourceId: "walla", sourceLang: "he", sourceTier: "tier1" },
+      ],
+    };
+    assert.ok(
+      computeStoryGravity(freshSingleBreaking, now) > computeStoryGravity(staleDualBreaking, now),
+      "Fresh 15m breaking news should outrank a 10h-old 2-source story"
+    );
   });
 
   it("caps top-10 feed slots at a maximum of 3 items per category when diverse stories exist", () => {
@@ -425,6 +449,84 @@ describe("Story Schema Contract & buildStoryObject", () => {
     ]);
     assert.deepEqual(crossCatDup.map((s) => s.id), ["cluster-cross-1"]);
 
+    const mixedSubDup = deduplicateFinalStories([
+      {
+        id: "cluster-avdija-match",
+        category: "nba",
+        articleKind: "single_event",
+        subEventType: "match_coverage",
+        independentSourceCount: 2,
+        wordCount: 320,
+        pubDateTimestamp: nowTs,
+        headline: '"עושה הרבה הצגות": מאמן מינסוטה עקץ את אבדיה, בפורטלנד החמיאו',
+        articles: [{ id: "a-ynet", sourceId: "ynet" }, { id: "a-walla", sourceId: "walla" }],
+      },
+      {
+        id: "cluster-avdija-quote-dup",
+        category: "nba",
+        articleKind: "single_event",
+        subEventType: "off_pitch_drama",
+        independentSourceCount: 1,
+        wordCount: 220,
+        pubDateTimestamp: nowTs - 60000,
+        headline: 'מאמן מינסוטה תקף את דני אבדיה: "עושה הרבה פלופים"',
+        articles: [{ id: "a-walla-2", sourceId: "walla" }],
+      },
+    ]);
+    assert.deepEqual(mixedSubDup.map((s) => s.id), ["cluster-avdija-match"]);
+
+    const postSynthDup = deduplicateFinalStories(
+      [
+        {
+          id: "cluster-spurs-presser",
+          category: "tottenham",
+          articleKind: "single_event",
+          subEventType: "match_coverage",
+          independentSourceCount: 1,
+          wordCount: 400,
+          pubDateTimestamp: nowTs,
+          headline: "מסיבת עיתונאים בטוטנהאם: רוברטו דה זרבי לקראת המשחק מול פולהאם",
+          summary: "מאמן טוטנהאם דיבר על מצב הפצועים לפני המשחק מול פולהאם.",
+          tldrBullets: ["נקודה מאומתת 1", "נקודה מאומתת 2"],
+          articles: [
+            {
+              id: "a-fl-1",
+              sourceId: "footballlondon",
+              sourceName: "Football.London",
+              title: "Tottenham press conference LIVE - De Zerbi on Fulham",
+            },
+          ],
+        },
+        {
+          id: "cluster-spurs-update",
+          category: "tottenham",
+          articleKind: "single_event",
+          subEventType: "injury_report",
+          independentSourceCount: 1,
+          wordCount: 300,
+          pubDateTimestamp: nowTs - 60000,
+          headline: "חדשות טוטנהאם: רוברטו דה זרבי סיפק עדכון על שחקנים לקראת פולהאם",
+          summary: "עדכון שחקנים לפני פולהאם.",
+          tldrBullets: ["עדכון פצועים"],
+          articles: [
+            {
+              id: "a-fl-2",
+              sourceId: "footballlondon",
+              sourceName: "Football.London",
+              title: "Tottenham boost confirmed ahead of Fulham",
+            },
+          ],
+        },
+      ],
+      { preserveSynthesized: true }
+    );
+    assert.deepEqual(postSynthDup.map((s) => s.id), ["cluster-spurs-presser"]);
+    assert.equal(
+      postSynthDup[0].headline,
+      "מסיבת עיתונאים בטוטנהאם: רוברטו דה זרבי לקראת המשחק מול פולהאם"
+    );
+    assert.deepEqual(postSynthDup[0].tldrBullets, ["נקודה מאומתת 1", "נקודה מאומתת 2"]);
+
     const missingFields = { ...story, headline: "", articles: [], pubDateTimestamp: undefined };
     const missingCheck = validateStoryContract(missingFields);
     assert.equal(missingCheck.valid, false);
@@ -434,6 +536,13 @@ describe("Story Schema Contract & buildStoryObject", () => {
     const scriptCheck = validateStoryContract(corruptedHebrew);
     assert.equal(scriptCheck.valid, false);
     assert.equal(scriptCheck.errors.length, 2);
+
+    const englishLeakCheck = validateStoryContract({
+      ...story,
+      headline: "Mario Hezonja embraces dirty work for Cavs",
+    });
+    assert.equal(englishLeakCheck.valid, false);
+    assert.ok(englishLeakCheck.errors.some((e) => e.includes("missing required Hebrew")));
   });
 
   it("plans atomic deletions of zombie same-version duplicates via planFirestoreSyncDeletes", () => {

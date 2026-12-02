@@ -52,6 +52,15 @@ const PROMO_OR_NOISE_PATTERNS = [
   "today's other quizzes",
   "football daily quiz",
   "former bbc radio presenter",
+  "tottenham hotspur news",
+  "news and links",
+  "daily links",
+  "promo code",
+  "kalshi",
+  "betting odds",
+  "tickets for this weekend",
+  "how to get tickets",
+  "last-minute",
 ];
 
 const NON_SPORTS_URL_SEGMENTS = [
@@ -252,10 +261,14 @@ export function validateStoryContract(story) {
   const headCheck = validateHebrewText(story.headline);
   if (!headCheck.valid) {
     errors.push(`headline validation failed: ${headCheck.issues.join(", ")}`);
+  } else if (typeof story.headline === "string" && story.headline && !/[\u0590-\u05ff]/.test(story.headline)) {
+    errors.push("headline missing required Hebrew characters");
   }
   const sumCheck = validateHebrewText(story.summary);
   if (!sumCheck.valid) {
     errors.push(`summary validation failed: ${sumCheck.issues.join(", ")}`);
+  } else if (typeof story.summary === "string" && story.summary && !/[\u0590-\u05ff]/.test(story.summary)) {
+    errors.push("summary missing required Hebrew characters");
   }
   return { valid: errors.length === 0, errors };
 }

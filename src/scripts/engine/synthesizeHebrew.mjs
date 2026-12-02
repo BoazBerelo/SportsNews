@@ -168,7 +168,7 @@ ${glossaryClause}
 4. SCRIPT PURITY: Output clean Hebrew. Use standalone acronyms like NBA separated cleanly by spaces/hyphens — NEVER glue English letters inside a Hebrew word.
 5. Output JSON for each cluster:
    - "id": exact string id copied verbatim from input
-   - "headlineHe": crisp Hebrew headline (required when keepExistingHeadline=false)
+   - "headlineHe": crisp Hebrew headline written strictly in Hebrew script (required when keepExistingHeadline=false — NEVER echo an English headline verbatim)
    - "summaryHe": concise 1-2 sentence Hebrew summary
    - "tldrBullets": array of exactly 3 short factual Hebrew bullet points summarizing verified source facts.
 
@@ -286,7 +286,7 @@ Stories: ${JSON.stringify(targets)}`;
       if (!needsRetry) continue;
 
       const retryRes = await callGeminiJson({
-        prompt: `Write strictly factual Hebrew headlineHe, summaryHe (1-2 sentences), and 3 tldrBullets using ONLY clubs, opponents, and numbers explicitly present in these sources. NEVER guess or insert any unmentioned club name or score. Return ONLY JSON: { "headlineHe": "...", "summaryHe": "...", "tldrBullets": ["..."] }\nSources: ${JSON.stringify(
+        prompt: `Write strictly factual Hebrew headlineHe, summaryHe (1-2 sentences), and 3 tldrBullets using ONLY clubs, opponents, and numbers explicitly present in these sources. CRITICAL: headlineHe and summaryHe MUST be written in Hebrew script (never copy an English headline). NEVER guess or insert any unmentioned club name or score. Return ONLY JSON: { "headlineHe": "...", "summaryHe": "...", "tldrBullets": ["..."] }\nSources: ${JSON.stringify(
           (story.articles || []).slice(0, 4).map((a) => ({
             head: a.headline,
             lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 240),
@@ -334,7 +334,19 @@ Stories: ${JSON.stringify(targets)}`;
         }
       }
 
-      // Deterministic no-English-summary-leak safety net
+      // Deterministic no-English-headline / no-English-summary safety net
+      if (!/[\u0590-\u05ff]/.test(story.headline || "")) {
+        const heCandidate =
+          (story.tldrBullets || []).find((b) => /[\u0590-\u05ff]/.test(b)) ||
+          (/[\u0590-\u05ff]/.test(story.summary || "") ? String(story.summary).split(/[.!?]/)[0].trim() : "");
+        if (
+          heCandidate &&
+          validateHebrewText(heCandidate).valid &&
+          verifyGroundedHebrewOutput(heCandidate, story.articles, story.entityKeys).grounded
+        ) {
+          story.headline = heCandidate.length > 95 ? `${heCandidate.slice(0, 92).trim()}...` : heCandidate;
+        }
+      }
       if (!/[\u0590-\u05ff]/.test(story.summary || "")) {
         const heBullet = (story.tldrBullets || []).find((b) => /[\u0590-\u05ff]/.test(b));
         story.summary = heBullet || (/[\u0590-\u05ff]/.test(story.headline) ? story.headline : "דיווח ספורט עדכני.");

@@ -16,6 +16,7 @@ import {
   isFreshRealStory,
   isLiveTickerStory,
   filterStoriesForView,
+  formatHeaderSyncStatus,
   formatRelativeHebrewTime,
   summarizeFeedRefresh,
   MAX_STORY_AGE_MS,
@@ -553,5 +554,36 @@ describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-
     const offline = summarizeFeedRefresh([baseStory], [], false, tCheck);
     assert.equal(offline.tone, "error");
     assert.ok(offline.message.includes("לא ניתן להתחבר לשרת כרגע"));
+
+    const staleBackend = summarizeFeedRefresh(
+      [baseStory],
+      [baseStory],
+      true,
+      tCheck,
+      tCheck - 3 * 3600 * 1000
+    );
+    assert.equal(staleBackend.tone, "neutral");
+    assert.ok(staleBackend.message.includes("אין סריקה חדשה עדיין"));
+    assert.ok(staleBackend.message.includes("לפני 3 שע׳"));
+
+    const headerStale = formatHeaderSyncStatus({
+      engineSyncedAt: tCheck - 3 * 3600 * 1000,
+      newestStoryTs: tCheck - 3 * 3600 * 1000,
+      lastCheckedAt: tCheck,
+      nowTs: tCheck,
+      isRefreshing: false,
+    });
+    assert.equal(headerStale.isStale, true);
+    assert.equal(headerStale.text, "עודכן לפני 3 שע׳");
+
+    const headerFresh = formatHeaderSyncStatus({
+      engineSyncedAt: tCheck - 10 * 60 * 1000,
+      newestStoryTs: tCheck - 10 * 60 * 1000,
+      lastCheckedAt: tCheck,
+      nowTs: tCheck,
+      isRefreshing: false,
+    });
+    assert.equal(headerFresh.isStale, false);
+    assert.equal(headerFresh.text, "נבדק עכשיו · מסונכרן");
   });
 });

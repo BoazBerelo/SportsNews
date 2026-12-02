@@ -11,13 +11,14 @@ import { BentoPulseRow } from "@/components/BentoPulseRow";
 import { SportCategory, Story, SourceArticle } from "@/types/story";
 import {
   subscribeToStories,
+  subscribeToSyncMeta,
   refreshStoriesFromServer,
-  getStoriesFromCdnFeed,
+  getStoriesFromCdnFeedWithMeta,
 } from "@/lib/firestoreService";
 import {
   isFreshRealStory,
   filterStoriesForView,
-  formatRelativeHebrewTime,
+  formatHeaderSyncStatus,
   summarizeFeedRefresh,
   FeedTab,
   RefreshSummary,
@@ -54,6 +55,7 @@ export default function Home() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastUpdatedText] = useState("עודכן עכשיו");
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
+  const [engineSyncedAt, setEngineSyncedAt] = useState<number | null>(null);
   const [refreshToast, setRefreshToast] = useState<RefreshSummary | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [nowTs, setNowTs] = useState<number | null>(null);
@@ -182,6 +184,7 @@ export default function Home() {
     // WHY: Only a non-empty real-time Firestore snapshot may supersede CDN hydration; an early
     // empty/offline snapshot must never cause `/feeds/all.json` stories to be discarded.
     let receivedNonEmptyRealtimeSync = false;
+    let receivedMetaSync = false;
     let cdnResolved = false;
 
     const loadingFailsafe = setTimeout(() => {
@@ -193,10 +196,14 @@ export default function Home() {
       if (mounted) setNowTs(Date.now());
     }, 60_000);
 
-    getStoriesFromCdnFeed("all", 4000)
-      .then((cdnStories) => {
+    getStoriesFromCdnFeedWithMeta("all", 4000)
+      .then(({ stories: cdnStories, generatedAt }) => {
         cdnResolved = true;
-        if (!mounted || receivedNonEmptyRealtimeSync) return;
+        if (!mounted) return;
+        if (!receivedMetaSync && generatedAt) {
+          setEngineSyncedAt(generatedAt);
+        }
+        if (receivedNonEmptyRealtimeSync) return;
         const freshCdn = (cdnStories || []).filter((st) => isFreshRealStory(st));
         if (freshCdn.length > 0) {
           clearTimeout(loadingFailsafe);
@@ -212,6 +219,12 @@ export default function Home() {
       .catch(() => {
         cdnResolved = true;
       });
+
+    const unsubscribeMeta = subscribeToSyncMeta((ts) => {
+      if (!mounted || !ts) return;
+      receivedMetaSync = true;
+      setEngineSyncedAt(ts);
+    });
 
     const unsubscribe = subscribeToStories(
       (firestoreStories) => {
@@ -250,6 +263,9 @@ export default function Home() {
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
+      if (typeof unsubscribeMeta === "function") {
+        unsubscribeMeta();
+      }
     };
   }, []);
 
@@ -283,11 +299,16 @@ export default function Home() {
       setNowTs(checkedAt);
 
       const fresh = (result.stories || []).filter((st) => isFreshRealStory(st, checkedAt));
+      const resolvedSyncedAt =
+        typeof result.lastSyncedAt === "number" && result.lastSyncedAt > 0
+          ? result.lastSyncedAt
+          : engineSyncedAt;
       const summary = summarizeFeedRefresh(
         stories,
         fresh.length > 0 ? fresh : stories,
         result.ok,
-        checkedAt
+        checkedAt,
+        resolvedSyncedAt
       );
 
       // Ensure at least a 350ms spin so the user sees immediate tactile confirmation of the tap
@@ -298,6 +319,9 @@ export default function Home() {
 
       if (result.ok) {
         setLastCheckedAt(checkedAt);
+        if (typeof result.lastSyncedAt === "number" && result.lastSyncedAt > 0) {
+          setEngineSyncedAt(result.lastSyncedAt);
+        }
         if (fresh.length > 0) {
           setStories(fresh);
           try {
@@ -377,23 +401,23 @@ export default function Home() {
     return filterStoriesForView(freshOnly, currentBottomTab, selectedCategory, savedStoryIds);
   }, [stories, currentBottomTab, selectedCategory, savedStoryIds, nowTs]);
 
-  const headerUpdatedText = useMemo(() => {
-    if (isRefreshing) return "בודק עדכונים...";
-    if (lastCheckedAt !== null && nowTs !== null && nowTs - lastCheckedAt < 60_000) {
-      return "נבדק עכשיו · מסונכרן";
-    }
-    if (nowTs === null || stories.length === 0) return lastUpdatedText;
-    const latestTs = stories.reduce(
+  const { text: headerUpdatedText, isStale: isSyncStale } = useMemo(() => {
+    const newestStoryTs = stories.reduce(
       (max, st) =>
         typeof st.pubDateTimestamp === "number" && st.pubDateTimestamp > max
           ? st.pubDateTimestamp
           : max,
       0
     );
-    if (!latestTs) return lastUpdatedText;
-    const rel = formatRelativeHebrewTime(latestTs, lastUpdatedText, nowTs);
-    return rel === "עכשיו" ? "עודכן עכשיו מסונכרן" : `עודכן ${rel}`;
-  }, [isRefreshing, lastCheckedAt, stories, nowTs, lastUpdatedText]);
+    return formatHeaderSyncStatus({
+      engineSyncedAt,
+      newestStoryTs,
+      lastCheckedAt,
+      nowTs,
+      isRefreshing,
+      fallbackText: lastUpdatedText,
+    });
+  }, [isRefreshing, lastCheckedAt, engineSyncedAt, stories, nowTs, lastUpdatedText]);
 
   const { primaryStories, backfillStories, isPersonalized } = useMemo(() => {
     if (currentBottomTab === "saved" || selectedCategory !== "all") {
@@ -435,6 +459,7 @@ export default function Home() {
 
       <Header
         lastUpdatedText={headerUpdatedText}
+        isSyncStale={isSyncStale}
         isRefreshing={isRefreshing}
         onRefresh={handleRefresh}
         theme={theme}

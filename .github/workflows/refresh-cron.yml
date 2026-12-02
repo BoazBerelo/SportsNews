@@ -2,10 +2,14 @@ name: Auto-Refresh Sports Feeds & Stories
 
 on:
   schedule:
-    # Run at staggered off-peak minutes every ~20m to avoid GitHub Actions :00/:30 throttling
+    # Backup schedule; primary reliable 15m triggers use external workflow_dispatch (docs/EXTERNAL_CRON_SETUP.md)
     - cron: '7,27,47 * * * *'
   workflow_dispatch:
-    # Allows manual trigger anytime from GitHub Actions tab
+    # Allows manual or external-cron trigger anytime from GitHub REST API / Actions tab
+
+concurrency:
+  group: refresh-sports-feeds
+  cancel-in-progress: false
 
 jobs:
   refresh-and-cluster:
