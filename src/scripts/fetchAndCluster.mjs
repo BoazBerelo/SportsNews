@@ -849,8 +849,10 @@ export function deduplicateFinalStories(stories, { preserveSynthesized = false }
         (subB === "fan_violence_incident" || subB === "off_pitch_drama");
       const compatibleSub = subA === subB || incidentPair;
 
+      // WHY: Exact parity with Live QA Invariant #5 (`ov >= 4 || (sameSubEvent && ov >= 3 && dice >= 0.45)`)
+      // closes the `0.45 <= dice < 0.55` dead zone on post-synthesis Hebrew duplicate cards.
       const isSameCatDup =
-        sameCat && ((compatibleSub && (overlap >= 4 || (overlap >= 3 && dice >= 0.55))) || (overlap >= 4 && dice >= 0.50));
+        sameCat && (overlap >= 4 || (compatibleSub && overlap >= 3 && dice >= 0.45));
       const isCrossCatDup = !sameCat && overlap >= 4 && dice >= 0.65;
       if (!isSameCatDup && !isCrossCatDup) continue;
 
@@ -1570,7 +1572,10 @@ export async function run() {
     validFinalStories.push(st);
   }
 
-  const finalOutputStories = deduplicateFinalStories(validFinalStories, { preserveSynthesized: true });
+  const finalOutputStories = deduplicateFinalStories(
+    suppressRoundupDuplicateStories(validFinalStories),
+    { preserveSynthesized: true }
+  );
 
   console.log(
     `\nFinal Curated: ${finalOutputStories.length} stories (multi-source: ${
