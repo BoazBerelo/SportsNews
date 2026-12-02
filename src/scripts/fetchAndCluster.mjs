@@ -1625,7 +1625,7 @@ export async function run() {
   writeCdnFeeds(finalOutputStories);
 
   console.log(`Purged ${purgedCount} expired/legacy docs.`);
-  for (const story of validFinalStories) {
+  for (const story of finalOutputStories) {
     console.log(
       `✓ Saved [g:${story.gravityScore}] [${story.categoryLabel}] [${story.competitionBadge}] [${story.articleKind}] "${story.headline.slice(0, 44)}..." (${story.independentSourceCount} indep/${story.articles.length} arts)`
     );

@@ -57,10 +57,9 @@ const PROMO_OR_NOISE_PATTERNS = [
   "daily links",
   "promo code",
   "kalshi",
-  "betting odds",
   "tickets for this weekend",
   "how to get tickets",
-  "last-minute",
+  "last-minute tickets",
 ];
 
 const NON_SPORTS_URL_SEGMENTS = [

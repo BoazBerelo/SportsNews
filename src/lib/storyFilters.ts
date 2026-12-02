@@ -47,6 +47,14 @@ function formatLocalClockTime(tsMs: number): string {
  * snapshot timestamp) and newest story timestamp, preventing false "מסונכרן" claims during outages.
  * WHY: A client polling Firestore when the GitHub cron has stalled for hours must surface how old
  * the backend crawl actually is instead of reporting a misleading live sync badge.
+ * @param {object} params - Sync timestamps and current UI refresh state.
+ * @param {number|null} [params.engineSyncedAt] - Authoritative backend sync timestamp in ms.
+ * @param {number} [params.newestStoryTs] - Newest curated story publication timestamp in ms.
+ * @param {number|null} [params.lastCheckedAt] - Last client check timestamp in ms.
+ * @param {number|null} [params.nowTs] - Current epoch timestamp in ms.
+ * @param {boolean} [params.isRefreshing] - Whether a manual refresh is actively running.
+ * @param {string} [params.fallbackText] - Default Hebrew sync text when timestamps match live freshness.
+ * @returns {HeaderSyncStatus} Formatted Hebrew sync label and stale boolean indicator.
  */
 export function formatHeaderSyncStatus({
   engineSyncedAt = null,
