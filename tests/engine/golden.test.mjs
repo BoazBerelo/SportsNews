@@ -33,7 +33,11 @@ import {
   applyClusterCapsAndOrigin,
   suppressSupersededPreMatchClusters,
 } from "../../src/scripts/engine/clusterEngine.mjs";
-import { verifyGroundedHebrewOutput } from "../../src/scripts/engine/synthesizeHebrew.mjs";
+import {
+  verifyGroundedHebrewOutput,
+  isStoryGrounded,
+  enforceStoryGrounding,
+} from "../../src/scripts/engine/synthesizeHebrew.mjs";
 import { isOffTopicOrPromo, validateStoryContract } from "../../src/scripts/engine/validators.mjs";
 import { shouldBustRawCache } from "../../src/scripts/fetchAndCluster.mjs";
 
@@ -1645,5 +1649,59 @@ describe("Engine V2 Event Lifecycle, Sub-Event Split & Grounding Guard", () => {
       excerpt: "המשטרה בספרד חזרה בה: ''הצגת דגל רשמי אינה מהווה עבירת שנאה או אלימות''",
     });
     assert.equal(policySub, "off_pitch_drama");
+  });
+
+  it("blocks stale ungrounded 1:2 scoreline reuse, matches 6-paragraph CDN truncation parity, and self-heals via enforceStoryGrounding (run 47058451553 regression)", () => {
+    const palaceArticles = [
+      {
+        sourceId: "bbc",
+        sourceName: "BBC Sport",
+        headline: "Estevao's escape act drags Chelsea manager Alonso back from crisis point",
+        excerpt: "Chelsea manager Xabi Alonso is pulled back from crisis point by a late win against Crystal Palace.",
+        contentParagraphs: [
+          "Heartbreak for Palace as Chelsea end losing streak in dramatic fashion.",
+          "Crystal Palace led through Jean-Philippe Mateta before Chelsea struck twice in added time.",
+          "Levi Colwill and Estevao scored late at Stamford Bridge.",
+          "Alonso celebrated on the pitch.",
+          "Chelsea face Liverpool next.",
+          "Fans praised the dramatic comeback.",
+          // Paragraph 7+ is stripped by writeCdnFeeds() -> must NOT ground a 1:2 summary scoreline
+          "Final result Chelsea 2-1 Crystal Palace.",
+        ],
+      },
+    ];
+
+    const poisonedCachedStory = {
+      id: "cluster-2e24e26874f7",
+      headline: "אסטבאו מציל את צ'לסי עם ניצחון דרמטי על קריסטל פאלאס",
+      summary: "צ'לסי רשמה ניצחון דרמטי בדרך ל-1:2 על קריסטל פאלאס בסטמפורד ברידג'.",
+      tldrBullets: [
+        "צ'לסי גברה 1:2 על קריסטל פאלאס בבית.",
+        "לוי קולוויל ואסטבאו כבשו בתוספת הזמן.",
+      ],
+      entityKeys: ["football:men:chelsea", "football:men:crystal_palace"],
+      articles: palaceArticles,
+    };
+
+    // 1. Cached `1:2` must fail `isStoryGrounded` (6-paragraph parity with `writeCdnFeeds()`)
+    assert.equal(isStoryGrounded(poisonedCachedStory), false);
+    assert.equal(
+      verifyGroundedHebrewOutput("1:2", palaceArticles, poisonedCachedStory.entityKeys).grounded,
+      false
+    );
+
+    // 2. Deterministic enforcement strips ungrounded 1:2 bullet and heals summary to grounded Hebrew
+    const repaired = enforceStoryGrounding({ ...poisonedCachedStory });
+    assert.equal(repaired.grounded, true);
+    assert.equal(isStoryGrounded(repaired.story), true);
+    assert.deepEqual(repaired.story.tldrBullets, ["לוי קולוויל ואסטבאו כבשו בתוספת הזמן."]);
+    assert.equal(repaired.story.summary.includes("1:2"), false);
+
+    // 3. Ungrounded headline cannot pass enforceStoryGrounding
+    const ungroundedHead = enforceStoryGrounding({
+      ...poisonedCachedStory,
+      headline: "צ'לסי ניצחה 1:5 את קריסטל פאלאס",
+    });
+    assert.equal(ungroundedHead.grounded, false);
   });
 });
