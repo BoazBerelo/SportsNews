@@ -500,11 +500,18 @@ export async function judgeCandidatePairsWithGemini(
   }
 
   const CHUNK_SIZE = 20;
+  let quotaExhausted = false;
 
   for (let start = 0; start < shortlisted.length; start += CHUNK_SIZE) {
     const slice = shortlisted.slice(start, start + CHUNK_SIZE);
+    if (quotaExhausted) {
+      acceptedAll.push(
+        ...slice.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]))
+      );
+      continue;
+    }
     if (start > 0) {
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, 1200));
     }
 
     const promptPairs = slice.map((p) => ({
@@ -559,6 +566,11 @@ Pairs: ${JSON.stringify(promptPairs)}`;
       temperature: 0.05,
       label: "Judge",
     });
+
+    if (res.rateLimited) {
+      // WHY: Circuit-break remaining Judge chunks on HTTP 429 and finish deterministically without hammering API.
+      quotaExhausted = true;
+    }
 
     if (res.ok && Array.isArray(res.data?.verdicts)) {
       acceptedAll.push(...mapJudgeVerdicts(res.data.verdicts, slice, articles));

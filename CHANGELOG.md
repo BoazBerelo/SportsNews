@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.7.0] - 2026-12-03 (`feat/unified-quality-gate-and-429-resilience`)
+
+### Added & Changed
+- **Single-Source-of-Truth Feed Quality Gate (`src/scripts/engine/feedQualityGate.mjs`, `src/scripts/fetchAndCluster.mjs`, `tests/live/feedAudit.test.mjs`)**: Extracted all per-card and feed-wide production invariants into `feedQualityGate.mjs` (`auditSingleStory`, `findFeedPairwiseViolations`, `quarantineStoriesBeforePublish`, `evaluateQuarantineHealth`) shared directly between the pre-publish engine and the post-sync Live QA Gate. Anomalous edge-case cards (`<= 5` cards and `<= 15%`) are quarantined cleanly before reaching Firestore or CDN snapshots and reported in `meta/sync` and GitHub Job Summaries, while any systemic drop (`> 5` cards or `> 15%`), missing core category, or stale sync triggers an immediate CI/cron alert.
+- **Halved Gemini API Volume & Full 429 Circuit Breakers (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/clusterEngine.mjs`)**: Doubled Stage A `Extract` batch size (`8 -> 16` with `1.2s` pacing), increased `Judge` pacing (`600ms -> 1.2s`), and wired HTTP `429` `rateLimited` circuit breakers across both `Extract` (queuing remaining items to `pendingIds`) and `Judge` (falling back to deterministic pairing cleanly).
+- **Regression Coverage & Docs (`tests/engine/validators.test.mjs`, `tests/engine/chaos.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests verifying pre-publish quarantine, systemic threshold enforcement, and Stage A / Stage B `429` short-circuiting.
+
 ## [0.6.2] - 2026-12-03 (`fix/grounding-cache-parity-and-429-guard`)
 
 ### Fixed

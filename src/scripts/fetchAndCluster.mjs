@@ -71,6 +71,10 @@ import {
   isStoryGrounded,
   enforceStoryGrounding,
 } from "./engine/synthesizeHebrew.mjs";
+import {
+  quarantineStoriesBeforePublish,
+  evaluateQuarantineHealth,
+} from "./engine/feedQualityGate.mjs";
 
 function loadLocalEnvKey(name) {
   if (process.env[name]) return process.env[name];
@@ -915,7 +919,7 @@ async function commitBatchOps(db, ops, timeoutMs = 30000) {
   }
 }
 
-function writeCdnFeeds(stories) {
+function writeCdnFeeds(stories, extraAllMeta = {}) {
   try {
     const feedsDir = path.resolve(process.cwd(), "public/feeds");
     fs.mkdirSync(feedsDir, { recursive: true });
@@ -931,7 +935,11 @@ function writeCdnFeeds(stories) {
 
     fs.writeFileSync(
       path.join(feedsDir, "all.json"),
-      JSON.stringify({ generatedAt: Date.now(), stories: cleanPayload(stories) }, null, 2),
+      JSON.stringify(
+        { generatedAt: Date.now(), ...extraAllMeta, stories: cleanPayload(stories) },
+        null,
+        2
+      ),
       "utf8"
     );
 
@@ -1593,9 +1601,33 @@ export async function run() {
     { preserveSynthesized: true }
   );
 
+  // WHY: Run the single-source-of-truth quality gate BEFORE persistence so an isolated anomalous
+  // headline is quarantined silently instead of entering Firestore and breaking nightly cron alerts.
+  const { accepted: publishableStories, quarantined } = quarantineStoriesBeforePublish(
+    finalOutputStories,
+    { now }
+  );
+  for (const q of quarantined) {
+    console.warn(`  ⚠️ Quarantined ${q.id} ("${q.headline}"): ${q.reasons.join(" | ")}`);
+  }
+  const quarantineHealth = evaluateQuarantineHealth({
+    acceptedCount: publishableStories.length,
+    quarantinedCount: quarantined.length,
+  });
+  const quarantineSummary = {
+    count: quarantined.length,
+    ratio: Number(quarantineHealth.ratio.toFixed(3)),
+    healthy: quarantineHealth.healthy,
+    samples: quarantined.slice(0, 10).map((q) => ({
+      id: q.id,
+      headline: q.headline,
+      reasons: q.reasons.slice(0, 2),
+    })),
+  };
+
   console.log(
-    `\nFinal Curated: ${finalOutputStories.length} stories (multi-source: ${
-      finalOutputStories.filter((s) => s.articles.length > 1).length
+    `\nFinal Curated: ${publishableStories.length} stories published, ${quarantined.length} quarantined (multi-source: ${
+      publishableStories.filter((s) => s.articles.length > 1).length
     }, synthesized: ${storiesToSynthesize.length}, repaired Hebrew: ${repairedCount}).`
   );
 
@@ -1605,7 +1637,7 @@ export async function run() {
 
   const deleteRefs = planFirestoreSyncDeletes(
     existingStories.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() })),
-    finalOutputStories,
+    publishableStories,
     { schemaVersion: SCHEMA_VERSION, now }
   );
   for (const ref of deleteRefs) {
@@ -1613,8 +1645,8 @@ export async function run() {
   }
   const purgedCount = deleteRefs.length;
 
-  for (let i = 0; i < finalOutputStories.length; i++) {
-    const story = finalOutputStories[i];
+  for (let i = 0; i < publishableStories.length; i++) {
+    const story = publishableStories[i];
     batchOps.push({
       type: "set",
       ref: doc(db, "stories", story.id),
@@ -1626,27 +1658,50 @@ export async function run() {
     });
   }
 
-  if (finalOutputStories.length > 0) {
-    // WHY: Record authoritative backend crawl timestamp in `meta/sync` so the client UI can honestly
-    // distinguish an up-to-date backend sync from a stalled GitHub Actions cron schedule.
+  if (publishableStories.length > 0) {
+    // WHY: Record authoritative backend crawl timestamp + quarantine metrics in `meta/sync`.
     batchOps.push({
       type: "set",
       ref: doc(db, "meta", "sync"),
       data: {
         lastSyncedAt: now,
-        storyCount: finalOutputStories.length,
-        multiSourceCount: finalOutputStories.filter((s) => s.articles.length > 1).length,
-        categoriesPresent: [...new Set(finalOutputStories.map((s) => s.category))],
+        storyCount: publishableStories.length,
+        multiSourceCount: publishableStories.filter((s) => s.articles.length > 1).length,
+        categoriesPresent: [...new Set(publishableStories.map((s) => s.category))],
+        quarantineSummary,
         schemaVersion: SCHEMA_VERSION,
       },
     });
   }
 
   await commitBatchOps(db, batchOps, 30000);
-  writeCdnFeeds(finalOutputStories);
+  writeCdnFeeds(publishableStories, { quarantineSummary });
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    try {
+      const summaryLines = [
+        `### SportPulse Feed Sync Report`,
+        `- **Published:** ${publishableStories.length} stories | **Quarantined:** ${quarantined.length} (${(quarantineHealth.ratio * 100).toFixed(1)}%) | **Gate Health:** ${quarantineHealth.healthy ? "HEALTHY" : `ALERT (${quarantineHealth.reason})`}`,
+        ...(quarantined.length > 0
+          ? [
+              "",
+              "| Quarantined Story | Reason |",
+              "| :--- | :--- |",
+              ...quarantined
+                .slice(0, 10)
+                .map((q) => `| \`${q.id}\` ${q.headline} | ${q.reasons.join("; ")} |`),
+            ]
+          : []),
+        "",
+      ];
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summaryLines.join("\n")}\n`, "utf8");
+    } catch {
+      // Non-fatal if CI summary path is unwritable
+    }
+  }
 
   console.log(`Purged ${purgedCount} expired/legacy docs.`);
-  for (const story of finalOutputStories) {
+  for (const story of publishableStories) {
     console.log(
       `✓ Saved [g:${story.gravityScore}] [${story.categoryLabel}] [${story.competitionBadge}] [${story.articleKind}] "${story.headline.slice(0, 44)}..." (${story.independentSourceCount} indep/${story.articles.length} arts)`
     );

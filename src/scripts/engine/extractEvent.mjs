@@ -922,11 +922,18 @@ export async function extractArticleEventsWithGemini(
     return { extractedById, pendingIds };
   }
 
-  const BATCH_SIZE = 8;
+  const BATCH_SIZE = 16;
+  let quotaExhausted = false;
   for (let start = 0; start < articles.length; start += BATCH_SIZE) {
+    if (quotaExhausted) {
+      for (const art of articles.slice(start, start + BATCH_SIZE)) {
+        if (art?.id) pendingIds.add(art.id);
+      }
+      continue;
+    }
     if (start > 0) {
-      // WHY: Brief pacing between batches smooths free-tier RPM spikes and cuts pending_ai fallback rate.
-      await new Promise((r) => setTimeout(r, 600));
+      // WHY: 1.2s pacing between 16-article batches halves request volume and smooths free-tier RPM spikes.
+      await new Promise((r) => setTimeout(r, 1200));
     }
 
     const batch = articles.slice(start, start + BATCH_SIZE);
@@ -972,6 +979,11 @@ Articles: ${JSON.stringify(payloadItems)}`;
       temperature: 0.1,
       label: "Extract",
     });
+
+    if (res.rateLimited) {
+      // WHY: Circuit-break remaining batches on HTTP 429 quota exhaustion so Extract stops hammering API.
+      quotaExhausted = true;
+    }
 
     if (res.ok && Array.isArray(res.data?.items)) {
       const mapped = mapExtractionBatchItems(res.data.items, batch);
