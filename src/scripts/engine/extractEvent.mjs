@@ -894,7 +894,7 @@ export function mapExtractionBatchItems(items, batch) {
 }
 
 /**
- * Primary dynamic semantic extraction via Gemini in paced 8-article batches keyed by immutable `id`.
+ * Primary dynamic semantic extraction via Gemini in paced 16-article batches keyed by immutable `id`.
  * Classifies sport, category, competition badge, off-topic/betting promo flag, canonical
  * club entityKeys, key people, and atomic-event fingerprints purely from article text.
  * Failed items return in `pendingIds` to retry incrementally via `pending_ai`.

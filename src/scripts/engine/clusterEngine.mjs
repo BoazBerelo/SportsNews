@@ -511,6 +511,7 @@ export async function judgeCandidatePairsWithGemini(
       continue;
     }
     if (start > 0) {
+      // WHY: 1.2s pacing between 20-pair Judge chunks avoids RPM bursts on free/tier-1 quotas.
       await new Promise((r) => setTimeout(r, 1200));
     }
 
