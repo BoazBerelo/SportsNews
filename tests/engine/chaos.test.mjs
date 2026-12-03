@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 
 import { callGeminiJson } from "../../src/scripts/engine/geminiClient.mjs";
 import { extractArticleEventsWithGemini } from "../../src/scripts/engine/extractEvent.mjs";
+import { judgeCandidatePairsWithGemini } from "../../src/scripts/engine/clusterEngine.mjs";
 import {
   synthesizeClustersWithGemini,
   verifyGroundedHebrewOutput,
@@ -260,6 +261,47 @@ describe("Chaos & Fault-Injection Resilience Suite", () => {
       for (const s of result.stories) {
         assert.match(s.summary, /[\u0590-\u05ff]/);
       }
+    });
+
+    // Stage A Extract (BATCH_SIZE=16) and Stage B Judge (CHUNK_SIZE=20) also short-circuit remaining batches on 429
+    let extractCalls = 0;
+    await withMockedFetch(async () => {
+      extractCalls++;
+      return makeGeminiResponse({ error: "quota exceeded" }, 429);
+    }, async () => {
+      const arts = Array.from({ length: 20 }, (_, i) => ({
+        id: `art-429-${i}`,
+        sourceLang: "en",
+        feedHint: "nba",
+        headline: `Player ${i} scores 20 points`,
+        excerpt: "NBA game recap.",
+      }));
+      const extRes = await extractArticleEventsWithGemini(arts, "fake-key", ["mock-429"]);
+      assert.equal(extractCalls, 2); // Only batch 1 runs (2 attempts), batch 2 skipped cleanly
+      assert.equal(extRes.pendingIds.size, 20);
+    });
+
+    let judgeCalls = 0;
+    await withMockedFetch(async () => {
+      judgeCalls++;
+      return makeGeminiResponse({ error: "quota exceeded" }, 429);
+    }, async () => {
+      const arts = Array.from({ length: 26 }, (_, i) => ({
+        id: `j-art-${i}`,
+        sourceId: `src-${i}`,
+        category: "nba",
+        articleKind: "single_event",
+        eventPhase: "final_result",
+        subEventType: "match_coverage",
+        entityKeys: ["basketball:men:portland_trail_blazers"],
+        people: [],
+        headline: i === 0 ? "אבדיה הוביל את פורטלנד לניצחון" : `פורטלנד חגגה לאחר הניצחון חלק ${String.fromCharCode(65 + i)}`,
+        eventFingerprintEn: `deni avdija portland blazers game recap part ${i}`,
+      }));
+      const pairs = Array.from({ length: 25 }, (_, i) => ({ i: 0, j: i + 1, similarity: 0.9 }));
+      const accepted = await judgeCandidatePairsWithGemini(pairs, arts, "fake-key", ["mock-429"]);
+      assert.equal(judgeCalls, 2); // Only chunk 1 runs (2 attempts), chunk 2 falls back deterministically
+      assert.ok(Array.isArray(accepted));
     });
   });
 });

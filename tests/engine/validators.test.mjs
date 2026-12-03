@@ -28,6 +28,11 @@ import {
   planFirestoreSyncDeletes,
   suppressRoundupDuplicateStories,
 } from "../../src/scripts/fetchAndCluster.mjs";
+import {
+  auditSingleStory,
+  quarantineStoriesBeforePublish,
+  evaluateQuarantineHealth,
+} from "../../src/scripts/engine/feedQualityGate.mjs";
 
 describe("Hebrew Script Purity Validator", () => {
   it("rejects stray CJK/fullwidth artifacts such as כオスונוס", () => {
@@ -653,5 +658,85 @@ describe("Story Schema Contract & buildStoryObject", () => {
       minFreshGuard: 10,
     });
     assert.deepEqual(outageDeletes, ["ref-zombie-delete"]);
+  });
+
+  it("quarantines anomalous/duplicate cards before publish and enforces systemic quarantine thresholds", () => {
+    const now = Date.UTC(2026, 11, 3, 10, 0, 0);
+    const cleanStory = {
+      id: "cluster-clean-1",
+      headline: "דני אבדיה הצטיין עם 24 נקודות בניצחון פורטלנד",
+      summary: "פורטלנד ניצחה בבית לאחר ערב התקפי מצוין של הכוכב הישראלי.",
+      category: "nba",
+      competitionBadge: "NBA",
+      storyType: "breaking",
+      articleKind: "single_event",
+      subEventType: "match_coverage",
+      eventPhase: "final_result",
+      imageUrl: "https://example.com/avdija.jpg",
+      pubDateTimestamp: now - 15 * 60 * 1000,
+      independentSourceCount: 2,
+      gravityScore: 420,
+      entityKeys: ["basketball:men:portland_trail_blazers"],
+      tldrBullets: ["דני אבדיה קלע 24 נקודות במדי פורטלנד."],
+      articles: [
+        {
+          sourceId: "ynet",
+          sourceName: "Ynet ספורט",
+          headline: "24 נקודות לאבדיה בניצחון פורטלנד",
+          excerpt: "פורטלנד ניצחה.",
+          originalUrl: "https://ynet.co.il/avdija-1",
+        },
+        {
+          sourceId: "walla",
+          sourceName: "וואלה! ספורט",
+          headline: "פורטלנד חגגה בזכות 24 נקודות של אבדיה",
+          excerpt: "משחק נהדר לפורוורד הישראלי.",
+          originalUrl: "https://sports.walla.co.il/avdija-1",
+        },
+      ],
+    };
+
+    assert.equal(auditSingleStory(cleanStory, { now }).valid, true);
+
+    const badUngrounded = {
+      ...cleanStory,
+      id: "cluster-bad-score",
+      headline: "צ'לסי ניצחה 4:0 במשחק דרמטי",
+      summary: "ניצחון חשוב לצ'לסי עם 4:0 משכנע במחזור הליגה האנגלית.",
+      category: "uefa-tournaments",
+      competitionBadge: "פרמייר ליג",
+      tldrBullets: [],
+      articles: [
+        {
+          sourceId: "bbc",
+          sourceName: "BBC Sport",
+          headline: "Chelsea beat Fulham late on",
+          excerpt: "Late victory at Stamford Bridge.",
+          originalUrl: "https://bbc.co.uk/chelsea-1",
+        },
+      ],
+    };
+    const badDup = {
+      ...cleanStory,
+      id: "cluster-dup-lower",
+      headline: "אבדיה כיכב עם 24 נקודות בניצחון של פורטלנד",
+      independentSourceCount: 1,
+      gravityScore: 100,
+      articles: cleanStory.articles.slice(0, 1),
+    };
+
+    const { accepted, quarantined } = quarantineStoriesBeforePublish(
+      [cleanStory, badUngrounded, badDup],
+      { now }
+    );
+    assert.deepEqual(accepted.map((s) => s.id), ["cluster-clean-1"]);
+    assert.deepEqual(
+      quarantined.map((q) => q.id).sort(),
+      ["cluster-bad-score", "cluster-dup-lower"]
+    );
+
+    assert.equal(evaluateQuarantineHealth({ acceptedCount: 55, quarantinedCount: 5 }).healthy, true);
+    assert.equal(evaluateQuarantineHealth({ acceptedCount: 55, quarantinedCount: 6 }).healthy, false);
+    assert.equal(evaluateQuarantineHealth({ acceptedCount: 10, quarantinedCount: 3 }).healthy, false);
   });
 });
