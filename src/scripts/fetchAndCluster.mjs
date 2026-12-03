@@ -66,7 +66,11 @@ import {
   isVagueHeadline,
 } from "./engine/clusterEngine.mjs";
 import { applyDiversityCap } from "./engine/rankingEngine.mjs";
-import { synthesizeClustersWithGemini } from "./engine/synthesizeHebrew.mjs";
+import {
+  synthesizeClustersWithGemini,
+  isStoryGrounded,
+  enforceStoryGrounding,
+} from "./engine/synthesizeHebrew.mjs";
 
 function loadLocalEnvKey(name) {
   if (process.env[name]) return process.env[name];
@@ -1530,7 +1534,14 @@ export async function run() {
       prev.summary.length > 10 &&
       /[\u0590-\u05ff]/.test(prev.summary) &&
       Array.isArray(prev.tldrBullets) &&
-      prev.tldrBullets.length > 0;
+      prev.tldrBullets.length > 0 &&
+      // WHY: Never reuse stale Firestore synthesis whose scores/clubs aren't grounded in current sources.
+      isStoryGrounded({
+        ...st,
+        headline: prev.headline || st.headline,
+        summary: prev.summary,
+        tldrBullets: prev.tldrBullets,
+      });
     const prevCount = prev?.independentSourceCount || prev?.articles?.length || 0;
     const nextCount = st.independentSourceCount || st.articles?.length || 1;
     const statusChanged = Boolean(
@@ -1564,6 +1575,11 @@ export async function run() {
 
   const validFinalStories = [];
   for (const st of finalStories) {
+    const groundResult = enforceStoryGrounding(st);
+    if (!groundResult.grounded) {
+      console.warn(`Skipping ungrounded story ${st.id}: "${String(st.headline || "").slice(0, 60)}"`);
+      continue;
+    }
     const check = validateStoryContract(st);
     if (!check.valid) {
       console.warn(`Skipping invalid story ${st.id}: ${check.errors.join("; ")}`);

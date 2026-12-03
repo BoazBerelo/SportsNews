@@ -222,4 +222,44 @@ describe("Chaos & Fault-Injection Resilience Suite", () => {
       assert.match(stories[0].summary, /[\u0590-\u05ff]/);
     });
   });
+
+  it("flags HTTP 429 rate-limit exhaustion and short-circuits redundant GroundedRetry calls", async () => {
+    let directCalls = 0;
+    await withMockedFetch(async () => {
+      directCalls++;
+      return makeGeminiResponse({ error: "rate limit" }, 429);
+    }, async () => {
+      const directRes = await callGeminiJson({
+        prompt: "Test 429 cascade",
+        apiKey: "fake-key",
+        modelCascade: ["mock-429"],
+        label: "RateLimitTest",
+      });
+      assert.equal(directRes.ok, false);
+      assert.equal(directRes.rateLimited, true);
+      assert.equal(directCalls, 2);
+    });
+
+    let synthCalls = 0;
+    await withMockedFetch(async () => {
+      synthCalls++;
+      return makeGeminiResponse({ error: "quota exceeded" }, 429);
+    }, async () => {
+      const stories = [1, 2, 3].map((i) => ({
+        id: `cluster-429-${i}`,
+        headline: `כותרת זמנית בעברית ${i}`,
+        summary: "English lead awaiting translation.",
+        categoryLabel: "NBA",
+        entityKeys: ["basketball:men:portland_trail_blazers"],
+        tldrBullets: [],
+        articles: [{ sourceId: "bbc", sourceName: "BBC", headline: `Game ${i}`, excerpt: "Summary." }],
+      }));
+      const result = await synthesizeClustersWithGemini(stories, "fake-key", ["mock-429"]);
+      // Batch attempt hits 429 twice (for mock-429 attempts 1 & 2), then short-circuits GroundedRetry!
+      assert.equal(synthCalls, 2);
+      for (const s of result.stories) {
+        assert.match(s.summary, /[\u0590-\u05ff]/);
+      }
+    });
+  });
 });

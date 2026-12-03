@@ -46,7 +46,7 @@ function stripJsonFences(rawText = "") {
  *   temperature?: number,
  *   label?: string
  * }} params
- * @returns {Promise<{ ok: boolean, data: any, model: string | null }>}
+ * @returns {Promise<{ ok: boolean, data: any, model: string | null, rateLimited?: boolean }>}
  */
 export async function callGeminiJson({
   prompt,
@@ -57,8 +57,10 @@ export async function callGeminiJson({
   label = "Gemini",
 }) {
   if (!apiKey || !prompt || !Array.isArray(modelCascade) || modelCascade.length === 0) {
-    return { ok: false, data: null, model: null };
+    return { ok: false, data: null, model: null, rateLimited: false };
   }
+
+  let saw429 = false;
 
   for (let mIdx = 0; mIdx < modelCascade.length; mIdx++) {
     const modelName = modelCascade[mIdx];
@@ -95,6 +97,9 @@ export async function callGeminiJson({
           console.warn(
             `  ${label} fallback (${modelName}, attempt ${attempt}/${maxAttempts}): HTTP ${res.status}`
           );
+          if (res.status === 429) {
+            saw429 = true;
+          }
           // Permanent model/request errors skip immediately without retry
           if (res.status === 400 || res.status === 404) {
             break;
@@ -124,5 +129,5 @@ export async function callGeminiJson({
     }
   }
 
-  return { ok: false, data: null, model: null };
+  return { ok: false, data: null, model: null, rateLimited: saw429 };
 }

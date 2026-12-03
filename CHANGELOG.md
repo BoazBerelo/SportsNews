@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.6.2] - 2026-12-03 (`fix/grounding-cache-parity-and-429-guard`)
+
+### Fixed
+- **Self-Healing Grounding Cache Guard & 6-Paragraph CDN Parity (`src/scripts/engine/synthesizeHebrew.mjs`, `src/scripts/fetchAndCluster.mjs`)**: Verified existing Firestore synthesis via `isStoryGrounded()` before reusing `prev.headline`/`prev.summary`/`prev.tldrBullets` (preventing poisoned cached scorelines such as run `47058451553`'s `1:2` in `cluster-2e24e26874f7` from blocking Live QA across cron ticks), aligned `verifyGroundedHebrewOutput()` to inspect `.slice(0, 6)` content paragraphs matching `writeCdnFeeds()`, and added deterministic final `enforceStoryGrounding()` right before persistence/CDN export.
+- **Gemini HTTP 429 Circuit Breaker (`src/scripts/engine/geminiClient.mjs`, `src/scripts/engine/synthesizeHebrew.mjs`)**: Surfaced `rateLimited` from `callGeminiJson()` and short-circuited cascading `GroundedRetry` / follow-up batch calls once HTTP 429 exhaustion occurs (`47031952851`).
+- **Regression Tests & Docs (`tests/engine/golden.test.mjs`, `tests/engine/chaos.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests for `isStoryGrounded()` / `enforceStoryGrounding()` / `.slice(0, 6)` parity (`cluster-2e24e26874f7`) and HTTP 429 retry circuit-breaking.
+
 ## [0.6.1] - 2026-12-02 (`fix/align-dedupe-threshold-with-live-qa`)
 
 ### Fixed

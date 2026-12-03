@@ -56,7 +56,8 @@ export function verifyGroundedHebrewOutput(text = "", sourceArticles = [], entit
   for (const a of sourceArticles || []) {
     if (!a) continue;
     sourceParts.push(a.headline || "", a.excerpt || "");
-    if (Array.isArray(a.contentParagraphs)) sourceParts.push(...a.contentParagraphs);
+    // WHY: Cap inspected body paragraphs at 6 to match `writeCdnFeeds()` truncation 1:1 with Live QA Invariant #8.
+    if (Array.isArray(a.contentParagraphs)) sourceParts.push(...a.contentParagraphs.slice(0, 6));
     if (Array.isArray(a.entityKeys)) sourceParts.push(...a.entityKeys);
   }
   if (Array.isArray(entityKeys)) sourceParts.push(...entityKeys);
@@ -93,6 +94,56 @@ export function verifyGroundedHebrewOutput(text = "", sourceArticles = [], entit
   return { grounded: issues.length === 0, issues, ungroundedClubs };
 }
 
+/**
+ * Verify that all user-visible synthesized story fields (`headline`, `summary`, `tldrBullets`)
+ * are strictly grounded against the story's current source articles and entities.
+ * WHY: Prevents stale poisoned synthesis reused from Firestore cache from failing Live QA Invariant #8.
+ * @param {object} story
+ * @returns {boolean}
+ */
+export function isStoryGrounded(story) {
+  if (!story || typeof story !== "object") return false;
+  const articles = story.articles || [];
+  const entityKeys = story.entityKeys || [];
+  if (!verifyGroundedHebrewOutput(story.headline || "", articles, entityKeys).grounded) return false;
+  if (!verifyGroundedHebrewOutput(story.summary || "", articles, entityKeys).grounded) return false;
+  if (Array.isArray(story.tldrBullets)) {
+    for (const bullet of story.tldrBullets) {
+      if (!verifyGroundedHebrewOutput(bullet, articles, entityKeys).grounded) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Deterministically strip or repair ungrounded bullets and summary text on a story before persistence.
+ * WHY: Acts as a final zero-hallucination safety gate even when Gemini retries fail or hit 429 quotas.
+ * @param {object} story
+ * @returns {{ grounded: boolean, story: object }}
+ */
+export function enforceStoryGrounding(story) {
+  if (!story || typeof story !== "object") return { grounded: false, story };
+  const articles = story.articles || [];
+  const entityKeys = story.entityKeys || [];
+
+  const headGrounded = verifyGroundedHebrewOutput(story.headline || "", articles, entityKeys).grounded;
+  if (!headGrounded) {
+    return { grounded: false, story };
+  }
+
+  const safeBullets = Array.isArray(story.tldrBullets)
+    ? story.tldrBullets.filter((b) => verifyGroundedHebrewOutput(b, articles, entityKeys).grounded)
+    : [];
+  story.tldrBullets = safeBullets;
+
+  if (!verifyGroundedHebrewOutput(story.summary || "", articles, entityKeys).grounded) {
+    const heBullet = safeBullets.find((b) => /[\u0590-\u05ff]/.test(b));
+    story.summary = heBullet || (/[\u0590-\u05ff]/.test(story.headline || "") ? story.headline : "דיווח ספורט עדכני.");
+  }
+
+  return { grounded: isStoryGrounded(story), story };
+}
+
 function buildContextGlossaryForTargets(targets) {
   const corpus = JSON.stringify(targets).toLowerCase();
   const matched = {};
@@ -123,11 +174,12 @@ export async function synthesizeClustersWithGemini(
   }
 
   let repairedCount = 0;
+  let quotaExhausted = false;
   // WHY: 6-story batches paired with Flash synthesis + immutable IDs prevent hallucination & index drift.
   const BATCH_SIZE = 6;
 
   for (let start = 0; start < stories.length; start += BATCH_SIZE) {
-    if (start > 0) {
+    if (start > 0 && !quotaExhausted) {
       await new Promise((r) => setTimeout(r, 600));
     }
 
@@ -175,14 +227,20 @@ ${glossaryClause}
 Return ONLY valid JSON: { "clusters": [ ... ] }
 Stories: ${JSON.stringify(targets)}`;
 
-    const res = await callGeminiJson({
-      prompt,
-      apiKey,
-      modelCascade,
-      timeoutMs: 25000,
-      temperature: 0.1,
-      label: "Synthesize",
-    });
+    const res = quotaExhausted
+      ? { ok: false, data: null, model: null, rateLimited: true }
+      : await callGeminiJson({
+          prompt,
+          apiKey,
+          modelCascade,
+          timeoutMs: 25000,
+          temperature: 0.1,
+          label: "Synthesize",
+        });
+    if (res.rateLimited) {
+      // WHY: Circuit-break redundant retry calls on HTTP 429 exhaustion instead of hammering free-tier RPM.
+      quotaExhausted = true;
+    }
 
     const brokenScriptFields = [];
     const ungroundedStoryIds = new Set();
@@ -285,19 +343,25 @@ Stories: ${JSON.stringify(targets)}`;
         !/[\u0590-\u05ff]/.test(story.summary || "");
       if (!needsRetry) continue;
 
-      const retryRes = await callGeminiJson({
-        prompt: `Write strictly factual Hebrew headlineHe, summaryHe (1-2 sentences), and 3 tldrBullets using ONLY clubs, opponents, and numbers explicitly present in these sources. CRITICAL: headlineHe and summaryHe MUST be written in Hebrew script (never copy an English headline). NEVER guess or insert any unmentioned club name or score. Return ONLY JSON: { "headlineHe": "...", "summaryHe": "...", "tldrBullets": ["..."] }\nSources: ${JSON.stringify(
-          (story.articles || []).slice(0, 4).map((a) => ({
-            head: a.headline,
-            lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 240),
-          }))
-        )}`,
-        apiKey,
-        modelCascade,
-        timeoutMs: 15000,
-        temperature: 0.05,
-        label: "GroundedRetry",
-      });
+      let retryRes = { ok: false, data: null, model: null, rateLimited: quotaExhausted };
+      if (!quotaExhausted) {
+        retryRes = await callGeminiJson({
+          prompt: `Write strictly factual Hebrew headlineHe, summaryHe (1-2 sentences), and 3 tldrBullets using ONLY clubs, opponents, and numbers explicitly present in these sources. CRITICAL: headlineHe and summaryHe MUST be written in Hebrew script (never copy an English headline). NEVER guess or insert any unmentioned club name or score. Return ONLY JSON: { "headlineHe": "...", "summaryHe": "...", "tldrBullets": ["..."] }\nSources: ${JSON.stringify(
+            (story.articles || []).slice(0, 4).map((a) => ({
+              head: a.headline,
+              lead: (a.excerpt || a.contentParagraphs?.[0] || "").slice(0, 240),
+            }))
+          )}`,
+          apiKey,
+          modelCascade,
+          timeoutMs: 15000,
+          temperature: 0.05,
+          label: "GroundedRetry",
+        });
+        if (retryRes.rateLimited) {
+          quotaExhausted = true;
+        }
+      }
 
       if (retryRes.ok && retryRes.data) {
         const rh = sanitizeHebrewText(retryRes.data.headlineHe || "");
