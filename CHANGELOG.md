@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.7.1] - 2026-12-07 (`fix/firestore-write-bandwidth-and-client-refresh`)
+
+### Fixed
+- **Diff-Only Firestore Persistence & Chunked Backoff Writes (`src/scripts/fetchAndCluster.mjs`)**: Trimmed persisted Firestore story `contentParagraphs` to `.slice(0, 6)` (matching CDN snapshots and `verifyGroundedHebrewOutput()` parity) and `raw_articles` to `.slice(0, 8)`, added `planStoryUpserts()` to skip unchanged `stories` documents while preserving original `createdAt` (~80–90% write bandwidth reduction), and hardened `commitBatchOps()` with `20`-op chunks, `350ms` inter-chunk pacing, and exponential backoff retries (`[2s, 5s, 10s]`) on `resource-exhausted` / timeout errors (`47754888205`, `47749728984`).
+- **Mobile/WebChannel Client Refresh Resilience (`src/lib/firestoreRest.ts`, `src/lib/firestoreService.ts`, `src/app/page.tsx`)**: Added bounded `limit(65)` Firestore queries, `sortFirestoreStories()` client ranking parity, raised `refreshStoriesFromServer()` timeout (`3500ms -> 5000ms`), and added a lightweight HTTPS `fetchStoriesViaFirestoreRest()` fallback across both initial hydration (when static CDN JSON is stale) and manual refresh so slow mobile WebChannel connections resolve directly from Firestore instead of hitting false `"לא ניתן להתחבר לשרת כרגע"` offline errors.
+- **Unit Coverage & Docs (`tests/engine/validators.test.mjs`, `tests/ui/ui.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests for `planStoryUpserts()`, `trimStoryForPersistence()`, `commitBatchOps()` chunking/retries, and `decodeFirestoreRestDocument()` / `sortFirestoreStories()`.
+
 ## [0.7.0] - 2026-12-03 (`feat/unified-quality-gate-and-429-resilience`)
 
 ### Added & Changed

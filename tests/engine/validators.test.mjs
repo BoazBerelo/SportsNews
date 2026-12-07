@@ -23,10 +23,14 @@ import {
 } from "../../src/scripts/engine/clusterEngine.mjs";
 import {
   buildStoryObject,
+  commitBatchOps,
   deduplicateFinalStories,
   determineStoryType,
+  isRetryableFirestoreError,
   planFirestoreSyncDeletes,
+  planStoryUpserts,
   suppressRoundupDuplicateStories,
+  trimStoryForPersistence,
 } from "../../src/scripts/fetchAndCluster.mjs";
 import {
   auditSingleStory,
@@ -738,5 +742,136 @@ describe("Story Schema Contract & buildStoryObject", () => {
     assert.equal(evaluateQuarantineHealth({ acceptedCount: 55, quarantinedCount: 5 }).healthy, true);
     assert.equal(evaluateQuarantineHealth({ acceptedCount: 55, quarantinedCount: 6 }).healthy, false);
     assert.equal(evaluateQuarantineHealth({ acceptedCount: 10, quarantinedCount: 3 }).healthy, false);
+  });
+
+  it("plans diff-only story upserts, caps persisted paragraphs at 6, and preserves existing createdAt", () => {
+    const now = Date.UTC(2026, 11, 7, 7, 0, 0);
+    const makeParas = (count) => Array.from({ length: count }, (_, idx) => `פסקה ${idx + 1}`);
+
+    const storyBase = {
+      id: "cluster-diff-1",
+      headline: "ניצחון חשוב למכבי חיפה",
+      summary: "מכבי חיפה ניצחה 0:2 בחוץ ועלתה למקום השני.",
+      tldrBullets: ["שערים במחצית השנייה.", "שמירה על רשת נקייה."],
+      eventPhase: "final_result",
+      subEventType: "match_coverage",
+      competitionBadge: "ליגת העל",
+      category: "israeli-football",
+      storyType: "breaking",
+      primaryArticleId: "art-1",
+      imageUrl: "https://example.com/1.jpg",
+      independentSourceCount: 2,
+      gravityScore: 300,
+      isHero: true,
+      pubDateTimestamp: now - 10 * 60 * 1000,
+      articles: [{ id: "art-1", contentParagraphs: makeParas(10) }],
+    };
+
+    const trimmed = trimStoryForPersistence(storyBase);
+    assert.equal(trimmed.articles[0].contentParagraphs.length, 6);
+
+    const existingMap = new Map([
+      [
+        "cluster-diff-1",
+        {
+          ...trimmed,
+          schemaVersion: 14,
+          createdAt: "ts-existing-1",
+        },
+      ],
+      [
+        "cluster-diff-legacy",
+        {
+          ...storyBase,
+          id: "cluster-diff-legacy",
+          isHero: false,
+          schemaVersion: 14,
+          createdAt: "ts-existing-legacy",
+          articles: [{ id: "art-2", contentParagraphs: makeParas(9) }],
+        },
+      ],
+    ]);
+
+    const legacyStory = { ...storyBase, id: "cluster-diff-legacy", isHero: false };
+    const newStory = { ...storyBase, id: "cluster-diff-new", isHero: false };
+
+    const plan1 = planStoryUpserts(existingMap, [storyBase, legacyStory, newStory], {
+      schemaVersion: 14,
+      now,
+    });
+    assert.equal(plan1.skippedCount, 1);
+    assert.deepEqual(plan1.upserts.map((u) => u.id), ["cluster-diff-legacy", "cluster-diff-new"]);
+    assert.equal(plan1.upserts[0].existingCreatedAt, "ts-existing-legacy");
+    assert.equal(plan1.upserts[0].story.articles[0].contentParagraphs.length, 6);
+    assert.equal(plan1.upserts[1].existingCreatedAt, null);
+
+    // Small gravity drift (< 15) should not trigger a write; headline or >= 15 gravity drift should.
+    const minorDrift = { ...storyBase, gravityScore: 308 };
+    const majorDrift = { ...storyBase, gravityScore: 320 };
+    const planMinor = planStoryUpserts(existingMap, [minorDrift], { schemaVersion: 14, now });
+    assert.equal(planMinor.skippedCount, 1);
+    assert.equal(planMinor.upserts.length, 0);
+
+    const planMajor = planStoryUpserts(existingMap, [majorDrift], { schemaVersion: 14, now });
+    assert.equal(planMajor.upserts.length, 1);
+  });
+
+  it("chunks Firestore batch writes at 20 ops with inter-chunk pacing and exponential backoff retries", async () => {
+    assert.equal(
+      isRetryableFirestoreError({
+        code: "resource-exhausted",
+        message: "8 RESOURCE_EXHAUSTED: This database has exceeded their maximum bandwidth for writes",
+      }),
+      true
+    );
+    assert.equal(isRetryableFirestoreError(new Error("Firestore batch commit timed out after 30000ms")), true);
+    assert.equal(isRetryableFirestoreError({ code: "permission-denied", message: "Missing permissions" }), false);
+
+    const ops = Array.from({ length: 45 }, (_, idx) => ({ type: "set", ref: `ref-${idx}`, data: { idx } }));
+    const chunkSizes = [];
+    const sleepDurations = [];
+    let firstChunkAttempts = 0;
+
+    await commitBatchOps(null, ops, 5000, {
+      chunkSize: 20,
+      chunkDelayMs: 350,
+      retryDelaysMs: [200, 500],
+      sleep: async (ms) => {
+        sleepDurations.push(ms);
+      },
+      commitChunk: async (chunk, attempt) => {
+        chunkSizes.push(`${chunk.length}@${attempt}`);
+        if (chunk[0].ref === "ref-0") {
+          firstChunkAttempts++;
+          if (firstChunkAttempts <= 2) {
+            const err = new Error("8 RESOURCE_EXHAUSTED: maximum bandwidth for writes");
+            err.code = "resource-exhausted";
+            throw err;
+          }
+        }
+      },
+    });
+
+    assert.deepEqual(chunkSizes, ["20@0", "20@1", "20@2", "20@0", "5@0"]);
+    assert.deepEqual(sleepDurations, [200, 500, 350, 350]);
+
+    // Non-retryable permission errors fail fast without backoff retries
+    let nonRetryAttempts = 0;
+    await assert.rejects(
+      () =>
+        commitBatchOps(null, ops.slice(0, 5), 5000, {
+          sleep: async () => {
+            throw new Error("Should not sleep on non-retryable error");
+          },
+          commitChunk: async () => {
+            nonRetryAttempts++;
+            const err = new Error("Missing permissions");
+            err.code = "permission-denied";
+            throw err;
+          },
+        }),
+      /Missing permissions/
+    );
+    assert.equal(nonRetryAttempts, 1);
   });
 });
