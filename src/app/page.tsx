@@ -14,6 +14,7 @@ import {
   subscribeToSyncMeta,
   refreshStoriesFromServer,
   getStoriesFromCdnFeedWithMeta,
+  fetchStoriesViaFirestoreRest,
 } from "@/lib/firestoreService";
 import {
   isFreshRealStory,
@@ -196,8 +197,8 @@ export default function Home() {
       if (mounted) setNowTs(Date.now());
     }, 60_000);
 
-    getStoriesFromCdnFeedWithMeta("all", 4000)
-      .then(({ stories: cdnStories, generatedAt }) => {
+    getStoriesFromCdnFeedWithMeta("all", 3000)
+      .then(async ({ stories: cdnStories, generatedAt }) => {
         cdnResolved = true;
         if (!mounted) return;
         if (!receivedMetaSync && generatedAt) {
@@ -211,6 +212,26 @@ export default function Home() {
           setIsLoading(false);
           try {
             localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(freshCdn));
+          } catch {
+            // Ignore storage errors
+          }
+          return;
+        }
+
+        // WHY: If static CDN snapshot is stale (>72h), hydrate immediately via plain HTTPS
+        // Firestore REST without waiting for slow WebChannel handshakes on mobile Safari.
+        const restRes = await fetchStoriesViaFirestoreRest(3500);
+        if (!mounted || receivedNonEmptyRealtimeSync) return;
+        if (typeof restRes.lastSyncedAt === "number" && restRes.lastSyncedAt > 0 && !receivedMetaSync) {
+          setEngineSyncedAt(restRes.lastSyncedAt);
+        }
+        const freshRest = (restRes.stories || []).filter((st) => isFreshRealStory(st));
+        if (freshRest.length > 0) {
+          clearTimeout(loadingFailsafe);
+          setStories(freshRest);
+          setIsLoading(false);
+          try {
+            localStorage.setItem(STORIES_CACHE_KEY, JSON.stringify(freshRest));
           } catch {
             // Ignore storage errors
           }
@@ -294,7 +315,7 @@ export default function Home() {
     }
 
     try {
-      const result = await refreshStoriesFromServer(3500);
+      const result = await refreshStoriesFromServer(5000);
       const checkedAt = Date.now();
       setNowTs(checkedAt);
 

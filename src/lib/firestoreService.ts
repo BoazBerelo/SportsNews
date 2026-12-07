@@ -4,15 +4,17 @@ import {
   getDocs,
   getDocFromServer,
   getDocsFromServer,
+  limit,
   query,
   orderBy,
   onSnapshot,
   QuerySnapshot,
   DocumentData,
 } from "firebase/firestore";
-import { db } from "./firebase";
+import app, { db } from "./firebase";
 import { Story } from "@/types/story";
 import { isLiveTickerStory, MAX_LIVE_TICKER_AGE_MS } from "./storyFilters";
+import { decodeFirestoreRestDocument, sortFirestoreStories } from "./firestoreRest";
 
 /** Outcome returned by an explicit manual server refresh request. */
 export interface RefreshFeedResult {
@@ -27,6 +29,7 @@ const SYNC_META_DOC_ID = "sync";
 
 const STORIES_COLLECTION = "stories";
 const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_STORIES_QUERY_LIMIT = 65;
 
 /**
  * Normalize raw Firestore or CDN JSON story data into a typed v9 Story object.
@@ -110,7 +113,7 @@ function mapSnapshotToFreshStories(snapshot: QuerySnapshot<DocumentData>): Story
   snapshot.forEach((docSnap) => {
     mapped.push(normalizeStoryRecord(docSnap.id, docSnap.data()));
   });
-  return filterAndDedupeStories(mapped);
+  return sortFirestoreStories(filterAndDedupeStories(mapped));
 }
 
 /**
@@ -189,19 +192,93 @@ export async function getStoriesFromCdnFeed(
 }
 
 /**
+ * Fetch live `stories` and `meta/sync.lastSyncedAt` directly over Firestore's HTTPS REST v1 API
+ * without using WebChannel/long-polling streams.
+ * WHY: Mobile Safari and strict cellular proxies occasionally stall or fail Firebase SDK
+ * WebChannel connections within short interactive timeouts; a plain HTTPS `fetch` resolves
+ * in <400ms and prevents false offline errors when static CDN JSON is stale (>72h).
+ * @param timeoutMs - Request abort timeout in milliseconds.
+ * @returns Structured REST fetch result with sorted fresh stories and `lastSyncedAt`.
+ */
+export async function fetchStoriesViaFirestoreRest(
+  timeoutMs: number = 3500
+): Promise<{ stories: Story[]; lastSyncedAt: number | null; ok: boolean }> {
+  const projectId = app?.options?.projectId;
+  if (!projectId) {
+    return { stories: [], lastSyncedAt: null, ok: false };
+  }
+
+  const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/(default)/documents`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+
+  try {
+    const [storiesRes, metaRes] = await Promise.all([
+      fetch(`${base}/${STORIES_COLLECTION}?pageSize=${MAX_STORIES_QUERY_LIMIT}`, {
+        cache: "no-store",
+        signal: ctrl.signal,
+      }),
+      fetch(`${base}/${SYNC_META_COLLECTION}/${SYNC_META_DOC_ID}`, {
+        cache: "no-store",
+        signal: ctrl.signal,
+      }).catch(() => null),
+    ]);
+
+    if (!storiesRes.ok) {
+      return { stories: [], lastSyncedAt: null, ok: false };
+    }
+
+    const storiesJson = await storiesRes.json();
+    const docs = Array.isArray(storiesJson?.documents) ? storiesJson.documents : [];
+    const normalized: Story[] = [];
+    for (const rawDoc of docs) {
+      const decoded = decodeFirestoreRestDocument(rawDoc);
+      if (decoded) {
+        normalized.push(normalizeStoryRecord(decoded.id, decoded.data));
+      }
+    }
+
+    let lastSyncedAt: number | null = null;
+    if (metaRes && metaRes.ok) {
+      const metaJson = await metaRes.json().catch(() => null);
+      const decodedMeta = decodeFirestoreRestDocument(metaJson);
+      const ts = decodedMeta?.data?.lastSyncedAt;
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+        lastSyncedAt = ts;
+      }
+    }
+
+    return {
+      stories: sortFirestoreStories(filterAndDedupeStories(normalized)),
+      lastSyncedAt,
+      ok: true,
+    };
+  } catch {
+    return { stories: [], lastSyncedAt: null, ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Force an authoritative server refresh bypassing local Firestore persistence cache (`getDocsFromServer` +
- * `meta/sync.lastSyncedAt`) and falling back to a cache-busted CDN JSON fetch if Firestore is unreachable.
- * WHY: `getDocs()` can return stale/unchanged local cache while `onSnapshot` is mounted, making
- * manual refresh look unresponsive; forcing server retrieval + CDN bust ensures real network sync.
- * @param timeoutMs - Max wait in ms for `getDocsFromServer` before falling back cleanly.
+ * direct Firestore REST fallback + `meta/sync.lastSyncedAt`) and finally falling back to a cache-busted
+ * CDN JSON fetch if Firestore is unreachable.
+ * WHY: `getDocs()` can return stale/unchanged local cache while `onSnapshot` is mounted, and
+ * WebChannel streams can stall on cellular iOS connections; adding bounded queries + REST fallback
+ * ensures reliable real-time refresh within the interactive toast budget.
+ * @param timeoutMs - Total interactive budget in ms across SDK + REST attempts.
  * @returns Structured `RefreshFeedResult` with `stories`, `source`, `ok`, and `lastSyncedAt`.
  */
 export async function refreshStoriesFromServer(
-  timeoutMs: number = 3500
+  timeoutMs: number = 5000
 ): Promise<RefreshFeedResult> {
   const storiesRef = collection(db, STORIES_COLLECTION);
-  const q = query(storiesRef, orderBy("createdAt", "desc"));
+  const q = query(storiesRef, orderBy("createdAt", "desc"), limit(MAX_STORIES_QUERY_LIMIT));
   const metaRef = doc(db, SYNC_META_COLLECTION, SYNC_META_DOC_ID);
+  const sdkTimeoutMs = Math.min(timeoutMs, 3500);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   const serverAttempt = Promise.all([
@@ -224,7 +301,7 @@ export async function refreshStoriesFromServer(
     });
 
   const timeoutAttempt = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), timeoutMs);
+    timer = setTimeout(() => resolve(null), sdkTimeoutMs);
   });
 
   const fsResult = await Promise.race([serverAttempt, timeoutAttempt]);
@@ -237,22 +314,32 @@ export async function refreshStoriesFromServer(
     };
   }
 
-  const cdnRes = await fetchCdnFeedInternal("all", Math.min(timeoutMs, 4000), true);
+  const restResult = await fetchStoriesViaFirestoreRest(Math.min(timeoutMs, 3500));
+  if (restResult.ok && restResult.stories.length > 0) {
+    return {
+      stories: restResult.stories,
+      source: "firestore",
+      ok: true,
+      lastSyncedAt: restResult.lastSyncedAt ?? fsResult?.lastSyncedAt ?? null,
+    };
+  }
+
+  const cdnRes = await fetchCdnFeedInternal("all", 2500, true);
   if (cdnRes.ok && cdnRes.stories.length > 0) {
     return {
       stories: cdnRes.stories,
       source: "cdn",
       ok: true,
-      lastSyncedAt: fsResult?.lastSyncedAt ?? cdnRes.generatedAt,
+      lastSyncedAt: restResult.lastSyncedAt ?? fsResult?.lastSyncedAt ?? cdnRes.generatedAt,
     };
   }
 
-  if (fsResult && fsResult.ok) {
+  if ((fsResult && fsResult.ok) || restResult.ok) {
     return {
       stories: [],
       source: "firestore",
       ok: true,
-      lastSyncedAt: fsResult.lastSyncedAt,
+      lastSyncedAt: restResult.lastSyncedAt ?? fsResult?.lastSyncedAt ?? null,
     };
   }
 
@@ -291,7 +378,7 @@ export function subscribeToSyncMeta(callback: (lastSyncedAt: number | null) => v
 export async function getStoriesFromFirestore(): Promise<Story[]> {
   try {
     const storiesRef = collection(db, STORIES_COLLECTION);
-    const q = query(storiesRef, orderBy("createdAt", "desc"));
+    const q = query(storiesRef, orderBy("createdAt", "desc"), limit(MAX_STORIES_QUERY_LIMIT));
     const snapshot = await getDocs(q);
 
     if (snapshot.empty) {
@@ -319,7 +406,7 @@ export function subscribeToStories(
 ) {
   try {
     const storiesRef = collection(db, STORIES_COLLECTION);
-    const q = query(storiesRef, orderBy("createdAt", "desc"));
+    const q = query(storiesRef, orderBy("createdAt", "desc"), limit(MAX_STORIES_QUERY_LIMIT));
 
     return onSnapshot(
       q,

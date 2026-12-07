@@ -32,6 +32,11 @@ import {
   isRecentSpoilerCandidate,
   recordImplicitSignal,
 } from "../../src/lib/personalization.ts";
+import {
+  decodeFirestoreRestDocument,
+  decodeFirestoreRestValue,
+  sortFirestoreStories,
+} from "../../src/lib/firestoreRest.ts";
 
 const ROOT_DIR = process.cwd();
 
@@ -585,5 +590,67 @@ describe("Phase 1 Onboarding Catalog, Personalization, Implicit Learning & Dual-
     });
     assert.equal(headerFresh.isStale, false);
     assert.equal(headerFresh.text, "נבדק עכשיו · מסונכרן");
+  });
+
+  it("decodes Firestore REST v1 Story documents and sorts stories by hero/gravity/recency", () => {
+    assert.equal(decodeFirestoreRestValue({ stringValue: "שלום" }), "שלום");
+    assert.equal(decodeFirestoreRestValue({ integerValue: "1796625930062" }), 1796625930062);
+    assert.equal(decodeFirestoreRestValue({ doubleValue: 412.5 }), 412.5);
+    assert.equal(decodeFirestoreRestValue({ booleanValue: true }), true);
+    assert.equal(decodeFirestoreRestValue({ nullValue: null }), null);
+
+    const decoded = decodeFirestoreRestDocument({
+      name: "projects/sports-news-pulse-2026/databases/(default)/documents/stories/cluster-abc123",
+      fields: {
+        headline: { stringValue: "מכבי תל אביב ניצחה בדרבי" },
+        gravityScore: { integerValue: "420" },
+        isHero: { booleanValue: true },
+        pubDateTimestamp: { integerValue: "1796625000000" },
+        tldrBullets: {
+          arrayValue: {
+            values: [{ stringValue: "נקודה ראשונה" }, { stringValue: "נקודה שנייה" }],
+          },
+        },
+        articles: {
+          arrayValue: {
+            values: [
+              {
+                mapValue: {
+                  fields: {
+                    id: { stringValue: "art-1" },
+                    sourceName: { stringValue: "Ynet ספורט" },
+                    wordCount: { integerValue: "210" },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    assert.equal(decoded?.id, "cluster-abc123");
+    assert.equal(decoded?.data.headline, "מכבי תל אביב ניצחה בדרבי");
+    assert.equal(decoded?.data.gravityScore, 420);
+    assert.equal(decoded?.data.isHero, true);
+    assert.deepEqual(decoded?.data.tldrBullets, ["נקודה ראשונה", "נקודה שנייה"]);
+    assert.equal(decoded?.data.articles[0].sourceName, "Ynet ספורט");
+    assert.equal(decoded?.data.articles[0].wordCount, 210);
+    assert.equal(decodeFirestoreRestDocument(null), null);
+    assert.equal(decodeFirestoreRestDocument({ fields: {} }), null);
+
+    const input = [
+      { id: "c", isHero: false, gravityScore: 300, pubDateTimestamp: 1000 },
+      { id: "a", isHero: false, gravityScore: 450, pubDateTimestamp: 500 },
+      { id: "hero", isHero: true, gravityScore: 200, pubDateTimestamp: 100 },
+      { id: "b", isHero: false, gravityScore: 450, pubDateTimestamp: 900 },
+    ];
+    const sorted = sortFirestoreStories(input);
+    assert.deepEqual(
+      sorted.map((s) => s.id),
+      ["hero", "b", "a", "c"]
+    );
+    // Input array stays untouched
+    assert.equal(input[0].id, "c");
   });
 });

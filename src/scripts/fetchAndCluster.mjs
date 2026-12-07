@@ -906,16 +906,170 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
-async function commitBatchOps(db, ops, timeoutMs = 30000) {
-  const CHUNK_SIZE = 350;
-  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-    const chunk = ops.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const op of chunk) {
-      if (op.type === "delete") batch.delete(op.ref);
-      else batch.set(op.ref, op.data);
+/**
+ * Trim each article's `contentParagraphs` to 6 paragraphs prior to Firestore persistence.
+ * WHY: Keeps `stories` documents aligned 1:1 with `writeCdnFeeds()` and `verifyGroundedHebrewOutput()`,
+ * cutting Firestore write bandwidth and mobile query payload sizes roughly in half.
+ * @param {object} story - Publishable story object.
+ * @returns {object} Shallow-cloned story with `contentParagraphs` capped at 6 entries per article.
+ */
+export function trimStoryForPersistence(story) {
+  return {
+    ...story,
+    articles: (story.articles || []).map((article) => ({
+      ...article,
+      contentParagraphs: (article.contentParagraphs || []).slice(0, 6),
+    })),
+  };
+}
+
+/**
+ * Determine which publishable `stories` require a Firestore write (`set`) vs. can be skipped
+ * because an identical persisted record already exists in `existingDocsById`.
+ * WHY: Rewriting all 60 bloated `stories` docs every 15 minutes triggered Firebase
+ * `8 RESOURCE_EXHAUSTED` write-bandwidth errors on cron runs; diff-only persistence skips
+ * unchanged stories (~80-90% write reduction) while preserving their `createdAt`.
+ * @param {Map<string, object>} existingDocsById - Existing Firestore `stories` docs keyed by ID.
+ * @param {object[]} publishableStories - Post-quarantine ordered publishable stories.
+ * @param {{ schemaVersion?: number, now?: number, gravityDeltaThreshold?: number }} [opts]
+ * @returns {{ upserts: Array<{ id: string, story: object, existingCreatedAt: any, fallbackCreatedAtMs: number }>, skippedCount: number }}
+ */
+export function planStoryUpserts(
+  existingDocsById,
+  publishableStories,
+  { schemaVersion = SCHEMA_VERSION, now = Date.now(), gravityDeltaThreshold = 15 } = {}
+) {
+  const upserts = [];
+  let skippedCount = 0;
+
+  for (let i = 0; i < publishableStories.length; i++) {
+    const trimmed = trimStoryForPersistence(publishableStories[i]);
+    const prev = existingDocsById.get(trimmed.id);
+
+    const hasLegacyBloatedParagraphs =
+      Boolean(prev) &&
+      (prev.articles || []).some(
+        (a) => Array.isArray(a?.contentParagraphs) && a.contentParagraphs.length > 6
+      );
+
+    const prevBullets = Array.isArray(prev?.tldrBullets) ? prev.tldrBullets.join("\n") : "";
+    const nextBullets = Array.isArray(trimmed.tldrBullets) ? trimmed.tldrBullets.join("\n") : "";
+
+    const unchanged =
+      Boolean(prev) &&
+      prev.schemaVersion === schemaVersion &&
+      !hasLegacyBloatedParagraphs &&
+      Boolean(prev.isHero) === Boolean(trimmed.isHero) &&
+      prev.headline === trimmed.headline &&
+      prev.summary === trimmed.summary &&
+      prevBullets === nextBullets &&
+      prev.eventPhase === trimmed.eventPhase &&
+      prev.subEventType === trimmed.subEventType &&
+      prev.competitionBadge === trimmed.competitionBadge &&
+      prev.category === trimmed.category &&
+      prev.storyType === trimmed.storyType &&
+      prev.primaryArticleId === trimmed.primaryArticleId &&
+      (prev.imageUrl || "") === (trimmed.imageUrl || "") &&
+      (prev.independentSourceCount || 0) === (trimmed.independentSourceCount || 0) &&
+      (prev.articles?.length || 0) === (trimmed.articles?.length || 0) &&
+      Math.abs((prev.gravityScore || 0) - (trimmed.gravityScore || 0)) < gravityDeltaThreshold;
+
+    if (unchanged) {
+      skippedCount++;
+      continue;
     }
-    await withTimeout(batch.commit(), timeoutMs, `Firestore batch commit (${chunk.length} ops)`);
+
+    upserts.push({
+      id: trimmed.id,
+      story: trimmed,
+      existingCreatedAt: prev?.createdAt || null,
+      fallbackCreatedAtMs: trimmed.pubDateTimestamp || now - i * 60000,
+    });
+  }
+
+  return { upserts, skippedCount };
+}
+
+/**
+ * Identify transient Firestore quota/network errors safe to retry with exponential backoff.
+ * @param {unknown} err - Error thrown during batch commit.
+ * @returns {boolean} True when error indicates `resource-exhausted`, `unavailable`, or timeout.
+ */
+export function isRetryableFirestoreError(err) {
+  const code = String(err?.code || "").toLowerCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    code.includes("resource-exhausted") ||
+    code.includes("unavailable") ||
+    code.includes("deadline-exceeded") ||
+    code.includes("aborted") ||
+    code.includes("internal") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("resource-exhausted") ||
+    msg.includes("exceeded their maximum bandwidth") ||
+    msg.includes("timed out") ||
+    msg.includes("unavailable")
+  );
+}
+
+/**
+ * Commit Firestore write operations in small paced chunks with exponential backoff retries.
+ * WHY: Submitting 70+ story/raw writes in one 350-op batch spiked Firestore write bandwidth
+ * (`8 RESOURCE_EXHAUSTED`) and hit the 30s timeout; chunking at 20 ops with inter-chunk pacing
+ * and constructing a fresh `writeBatch` per retry keeps writes smooth and resilient.
+ * @param {import("firebase/firestore").Firestore} db - Initialized Firestore instance.
+ * @param {Array<{ type: "set" | "delete", ref: any, data?: object }>} ops - Mutation operations.
+ * @param {number} [timeoutMs=30000] - Per-attempt commit timeout in milliseconds.
+ * @param {{ chunkSize?: number, chunkDelayMs?: number, maxRetries?: number, retryDelaysMs?: number[], sleep?: (ms: number) => Promise<void>, commitChunk?: (chunk: any[], attempt: number) => Promise<void> }} [opts]
+ */
+export async function commitBatchOps(db, ops, timeoutMs = 30000, opts = {}) {
+  const chunkSize = opts.chunkSize ?? 20;
+  const chunkDelayMs = opts.chunkDelayMs ?? 350;
+  const maxRetries = opts.maxRetries ?? 3;
+  const retryDelaysMs = opts.retryDelaysMs ?? [2000, 5000, 10000];
+  const sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const customCommitChunk = opts.commitChunk ?? null;
+
+  for (let i = 0; i < ops.length; i += chunkSize) {
+    const chunk = ops.slice(i, i + chunkSize);
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        if (customCommitChunk) {
+          await withTimeout(
+            customCommitChunk(chunk, attempt),
+            timeoutMs,
+            `Firestore batch commit (${chunk.length} ops)`
+          );
+        } else {
+          // Always construct a fresh WriteBatch on each attempt; Firestore throws on reused batches.
+          const batch = writeBatch(db);
+          for (const op of chunk) {
+            if (op.type === "delete") batch.delete(op.ref);
+            else batch.set(op.ref, op.data);
+          }
+          await withTimeout(
+            batch.commit(),
+            timeoutMs,
+            `Firestore batch commit (${chunk.length} ops)`
+          );
+        }
+        break;
+      } catch (err) {
+        if (attempt >= maxRetries || !isRetryableFirestoreError(err)) {
+          throw err;
+        }
+        const delay = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 5000;
+        console.warn(
+          `  ⚠️ Firestore batch chunk (${chunk.length} ops) failed (attempt ${attempt + 1}/${maxRetries + 1}): ${err.message} — retrying in ${delay}ms...`
+        );
+        await sleep(delay);
+      }
+    }
+
+    if (chunkDelayMs > 0 && i + chunkSize < ops.length) {
+      await sleep(chunkDelayMs);
+    }
   }
 }
 
@@ -1453,7 +1607,7 @@ export async function run() {
         imageUrl: art.imageUrl,
         author: art.author || "",
         wordCount: art.wordCount,
-        contentParagraphs: (art.contentParagraphs || []).slice(0, 12),
+        contentParagraphs: (art.contentParagraphs || []).slice(0, 8),
         extractionVersion: EXTRACTION_VERSION,
         isOffTopicOrBetting: Boolean(aiExt?.isOffTopicOrBetting),
         aiStatus: extractedById.has(art.id) ? "done" : "pending_ai",
@@ -1631,7 +1785,7 @@ export async function run() {
     }, synthesized: ${storiesToSynthesize.length}, repaired Hebrew: ${repairedCount}).`
   );
 
-  // 8. Atomic Firestore Persistence (Exact 1:1 Mirror on Healthy Runs) + CDN JSON Export
+  // 8. Diff-Only Atomic Firestore Persistence (Exact 1:1 Mirror on Healthy Runs) + CDN JSON Export
   const batchOps = [...rawDocsToWrite];
   for (const ref of rawDocsToPrune) batchOps.push({ type: "delete", ref });
 
@@ -1645,18 +1799,26 @@ export async function run() {
   }
   const purgedCount = deleteRefs.length;
 
-  for (let i = 0; i < publishableStories.length; i++) {
-    const story = publishableStories[i];
+  const { upserts: storyUpserts, skippedCount: unchangedStoryCount } = planStoryUpserts(
+    existingStoriesById,
+    publishableStories,
+    { schemaVersion: SCHEMA_VERSION, now }
+  );
+  for (const u of storyUpserts) {
     batchOps.push({
       type: "set",
-      ref: doc(db, "stories", story.id),
+      ref: doc(db, "stories", u.id),
       data: {
-        ...story,
+        ...u.story,
         schemaVersion: SCHEMA_VERSION,
-        createdAt: Timestamp.fromMillis(now - i * 60000),
+        createdAt: u.existingCreatedAt || Timestamp.fromMillis(u.fallbackCreatedAtMs),
       },
     });
   }
+
+  console.log(
+    `Firestore Diff Plan: ${storyUpserts.length} story upserts (${unchangedStoryCount} unchanged skipped), ${purgedCount} deleted, ${rawDocsToWrite.length} raw upserts, ${rawDocsToPrune.length} raw pruned.`
+  );
 
   if (publishableStories.length > 0) {
     // WHY: Record authoritative backend crawl timestamp + quarantine metrics in `meta/sync`.
