@@ -110,7 +110,7 @@ export interface Story {
   categoryLabel: string;
   /** Competition or club badge displayed on the card header. */
   competitionBadge?: string;
-  /** Distinguishes deep stories (3d retention) from breaking news (12h retention). */
+  /** Distinguishes deep stories (3d retention) from breaking news (24h retention). */
   storyType: StoryType;
   /** Structural kind used to keep roundups isolated from single-game clusters. */
   articleKind?: ArticleKind;
