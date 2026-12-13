@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.7.2] - 2026-12-13 (`fix/publish-clock-parity-and-vertical-balance`)
+
+### Fixed
+- **Publish-Clock Parity Across Quarantine & CDN Export (`src/scripts/fetchAndCluster.mjs`)**: Captured `publishNow = Date.now()` immediately before `quarantineStoriesBeforePublish()` and reused that exact timestamp across `planFirestoreSyncDeletes()`, `planStoryUpserts()`, `meta/sync.lastSyncedAt`, and `writeCdnFeeds({ generatedAt: publishNow })`, eliminating the ~90s scraping/synthesis clock drift window that allowed borderline `2.5h` live tickers to pass pre-publish quarantine and fail post-sync `feedAudit.test.mjs` Invariant #7 (`49124915940`).
+- **24h Breaking-News Retention & Core-Vertical Pool Reservation (`src/scripts/engine/validators.mjs`, `src/scripts/engine/rankingEngine.mjs`, `src/scripts/fetchAndCluster.mjs`, `src/types/story.ts`)**: Added `BREAKING_NEWS_TTL_MS` (`24h`, keeping `2.5h` `MAX_LIVE_TICKER_AGE_MS` for live tickers) so overnight US NBA recaps survive until the next evening slate, and added `selectBalancedCuratedPool()` reserving at least `3` stories for each `CORE_FEED_CATEGORIES` vertical inside the `60`-story pool without disturbing Top-10 slots—preventing Sunday European football peaks from pushing all NBA stories past index `60` (`49139221425`, `49140824511`, `49142413932`, `49144000093`).
+- **Engine Regression Coverage & Docs (`tests/engine/validators.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`)**: Added unit tests verifying `selectBalancedCuratedPool()`, `BREAKING_NEWS_TTL_MS` delete bounds, and `publishNow` (+90s) live-ticker boundary detection.
+
 ## [0.7.1] - 2026-12-07 (`fix/firestore-write-bandwidth-and-client-refresh`)
 
 ### Fixed

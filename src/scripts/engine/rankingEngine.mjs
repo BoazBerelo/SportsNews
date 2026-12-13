@@ -97,3 +97,94 @@ export function applyDiversityCap(
 
   return [...topSlots, ...deferred];
 }
+
+/** Core vertical categories guaranteed representation inside the 60-story published pool. */
+export const CORE_FEED_CATEGORIES = [
+  "uefa-tournaments",
+  "israeli-football",
+  "nba",
+  "euroleague",
+  "israeli-basketball",
+];
+
+/**
+ * Guarantee minimum core-vertical representation inside the curated pool (`maxTotal = 60`)
+ * without disturbing Top-N slots or overflowing the feed cap.
+ * WHY: Pure gravity slicing can drop overnight US verticals (like NBA) past index 60 during
+ * busy Sunday European/Israeli football windows, causing Live QA Invariant #11 failures even
+ * though valid NBA clusters exist in `rankedStories`.
+ * @param {object[]} rankedStories - Gravity-and-diversity ranked clusters.
+ * @param {{ maxTotal?: number, requiredCategories?: string[], minPerCategory?: number, protectedTopN?: number }} [opts]
+ * @returns {object[]} Balanced curated story pool of at most `maxTotal` stories.
+ */
+export function selectBalancedCuratedPool(
+  rankedStories,
+  {
+    maxTotal = 60,
+    requiredCategories = CORE_FEED_CATEGORIES,
+    minPerCategory = 3,
+    protectedTopN = 10,
+  } = {}
+) {
+  if (!Array.isArray(rankedStories) || rankedStories.length <= maxTotal) {
+    return Array.isArray(rankedStories) ? [...rankedStories] : [];
+  }
+
+  const selected = rankedStories.slice(0, maxTotal);
+  const overflow = rankedStories.slice(maxTotal);
+  const usedOverflowIndices = new Set();
+  const requiredSet = new Set(requiredCategories);
+  const counts = new Map();
+
+  for (const st of selected) {
+    const cat = st.category || "global-stories";
+    counts.set(cat, (counts.get(cat) || 0) + 1);
+  }
+
+  for (const cat of requiredCategories) {
+    while ((counts.get(cat) || 0) < minPerCategory) {
+      const candIdx = overflow.findIndex(
+        (st, idx) => !usedOverflowIndices.has(idx) && st.category === cat
+      );
+      if (candIdx === -1) break;
+
+      // Prefer evicting from the lowest-ranked tail slot whose category exceeds `minPerCategory`
+      let victimIdx = -1;
+      let highestCount = minPerCategory;
+      for (let idx = selected.length - 1; idx >= protectedTopN; idx--) {
+        const vCat = selected[idx].category || "global-stories";
+        const vCount = counts.get(vCat) || 0;
+        if (vCount > highestCount) {
+          highestCount = vCount;
+          victimIdx = idx;
+        }
+      }
+
+      // Fallback: evict from a non-required category with count > 1 without starving required verticals
+      if (victimIdx === -1) {
+        let fallbackBest = 1;
+        for (let idx = selected.length - 1; idx >= protectedTopN; idx--) {
+          const vCat = selected[idx].category || "global-stories";
+          const vCount = counts.get(vCat) || 0;
+          if (!requiredSet.has(vCat) && vCount > fallbackBest) {
+            fallbackBest = vCount;
+            victimIdx = idx;
+          }
+        }
+      }
+
+      if (victimIdx === -1) break;
+
+      const [victim] = selected.splice(victimIdx, 1);
+      const victimCat = victim.category || "global-stories";
+      counts.set(victimCat, Math.max(0, (counts.get(victimCat) || 1) - 1));
+
+      const promoted = overflow[candIdx];
+      usedOverflowIndices.add(candIdx);
+      selected.push(promoted);
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+  }
+
+  return selected;
+}

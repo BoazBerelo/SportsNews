@@ -5,8 +5,15 @@
  * off-topic/promo rejection, and current story schema checks.
  */
 
-/** Freshness TTL (12h) after which breaking-news stories expire from feed & Firestore. */
+/** Legacy 12h interval constant kept exported for backward-compatible callers/tests. */
 export const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+/**
+ * Breaking-news retention window (24h) before recaps/articles expire from Firestore & feeds.
+ * WHY: A strict 12h TTL expired overnight US NBA recaps (03:00-06:00 UTC) during afternoon
+ * European football peaks before the next NBA slate began (18:00+ UTC), starving the NBA vertical;
+ * live match tickers still expire strictly at 2.5h via `MAX_LIVE_TICKER_AGE_MS`.
+ */
+export const BREAKING_NEWS_TTL_MS = 24 * 60 * 60 * 1000;
 /** Maximum retention window (72h) for magazine/feature stories and CDN feeds. */
 export const MAX_STORY_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 

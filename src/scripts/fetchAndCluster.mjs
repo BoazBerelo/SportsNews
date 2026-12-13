@@ -34,7 +34,7 @@ import {
   getSourceMeta,
 } from "./engine/sourcesRegistry.mjs";
 import {
-  TWELVE_HOURS_MS,
+  BREAKING_NEWS_TTL_MS,
   MAX_STORY_AGE_MS,
   extractTruePublishedTimestamp,
   resolveArticleTimestamp,
@@ -65,7 +65,7 @@ import {
   canArticlesPotentiallyMerge,
   isVagueHeadline,
 } from "./engine/clusterEngine.mjs";
-import { applyDiversityCap } from "./engine/rankingEngine.mjs";
+import { applyDiversityCap, selectBalancedCuratedPool } from "./engine/rankingEngine.mjs";
 import {
   synthesizeClustersWithGemini,
   isStoryGrounded,
@@ -1087,10 +1087,15 @@ function writeCdnFeeds(stories, extraAllMeta = {}) {
         })),
       }));
 
+    const snapshotNow =
+      typeof extraAllMeta.generatedAt === "number" && Number.isFinite(extraAllMeta.generatedAt)
+        ? extraAllMeta.generatedAt
+        : Date.now();
+
     fs.writeFileSync(
       path.join(feedsDir, "all.json"),
       JSON.stringify(
-        { generatedAt: Date.now(), ...extraAllMeta, stories: cleanPayload(stories) },
+        { generatedAt: snapshotNow, ...extraAllMeta, stories: cleanPayload(stories) },
         null,
         2
       ),
@@ -1105,7 +1110,7 @@ function writeCdnFeeds(stories, extraAllMeta = {}) {
     for (const [cat, list] of byCat.entries()) {
       fs.writeFileSync(
         path.join(feedsDir, `${cat}.json`),
-        JSON.stringify({ generatedAt: Date.now(), category: cat, stories: cleanPayload(list) }, null, 2),
+        JSON.stringify({ generatedAt: snapshotNow, category: cat, stories: cleanPayload(list) }, null, 2),
         "utf8"
       );
     }
@@ -1152,7 +1157,7 @@ export function planFirestoreSyncDeletes(
     const publishedMs = data.pubDateTimestamp || data.createdAt?.toMillis?.() || 0;
     const age = now - publishedMs;
     const staleVersion = entry.id.startsWith("story-") || data.schemaVersion !== schemaVersion;
-    const expiredBreaking = data.storyType === "breaking" && age > TWELVE_HOURS_MS;
+    const expiredBreaking = data.storyType === "breaking" && age > BREAKING_NEWS_TTL_MS;
     const expiredTooOld = age > MAX_STORY_AGE_MS;
     const supersededByUrl = (data.articles || []).some((a) =>
       freshUrls.has(canonicalizeUrl(a.originalUrl))
@@ -1370,8 +1375,8 @@ export async function run() {
               art.skipReason = "cached article > 3d";
               return;
             }
-            if (art.storyType === "breaking" && now - art.pubDateTimestamp > TWELVE_HOURS_MS) {
-              art.skipReason = "expired breaking news (>12h)";
+            if (art.storyType === "breaking" && now - art.pubDateTimestamp > BREAKING_NEWS_TTL_MS) {
+              art.skipReason = "expired breaking news (>24h)";
               return;
             }
             cachedReadyArticles.push(art);
@@ -1438,8 +1443,8 @@ export async function run() {
           art.skipReason = "expired article (>3d)";
           return;
         }
-        if (art.storyType === "breaking" && now - art.pubDateTimestamp > TWELVE_HOURS_MS) {
-          art.skipReason = "expired breaking news (>12h)";
+        if (art.storyType === "breaking" && now - art.pubDateTimestamp > BREAKING_NEWS_TTL_MS) {
+          art.skipReason = "expired breaking news (>24h)";
           return;
         }
 
@@ -1665,9 +1670,12 @@ export async function run() {
     )
   );
 
-  // 6. League-Agnostic Universal Story Gravity Ranking + Diversity Cap
+  // 6. League-Agnostic Universal Story Gravity Ranking + Diversity Cap + Vertical Floor
   const rankedStories = applyDiversityCap(builtStories, { topN: 10, maxPerCategory: 3, now });
-  const curatedStories = rankedStories.slice(0, 60);
+  const curatedStories = selectBalancedCuratedPool(rankedStories, {
+    maxTotal: 60,
+    minPerCategory: 3,
+  });
 
   // Load existing Firestore stories early so shouldRefreshSynthesis avoids redundant AI calls
   let existingStories = { docs: [] };
@@ -1755,11 +1763,13 @@ export async function run() {
     { preserveSynthesized: true }
   );
 
-  // WHY: Run the single-source-of-truth quality gate BEFORE persistence so an isolated anomalous
-  // headline is quarantined silently instead of entering Firestore and breaking nightly cron alerts.
+  // WHY: Capture `publishNow` right before quarantine AND reuse it identically for `generatedAt`,
+  // preventing ~90s scraping/synthesis runtime drift from letting a 2.5h live ticker pass
+  // quarantine under start-of-run `now` and then fail Live QA under end-of-run `generatedAt`.
+  const publishNow = Date.now();
   const { accepted: publishableStories, quarantined } = quarantineStoriesBeforePublish(
     finalOutputStories,
-    { now }
+    { now: publishNow }
   );
   for (const q of quarantined) {
     console.warn(`  ⚠️ Quarantined ${q.id} ("${q.headline}"): ${q.reasons.join(" | ")}`);
@@ -1792,7 +1802,7 @@ export async function run() {
   const deleteRefs = planFirestoreSyncDeletes(
     existingStories.docs.map((d) => ({ id: d.id, ref: d.ref, data: d.data() })),
     publishableStories,
-    { schemaVersion: SCHEMA_VERSION, now }
+    { schemaVersion: SCHEMA_VERSION, now: publishNow }
   );
   for (const ref of deleteRefs) {
     batchOps.push({ type: "delete", ref });
@@ -1802,7 +1812,7 @@ export async function run() {
   const { upserts: storyUpserts, skippedCount: unchangedStoryCount } = planStoryUpserts(
     existingStoriesById,
     publishableStories,
-    { schemaVersion: SCHEMA_VERSION, now }
+    { schemaVersion: SCHEMA_VERSION, now: publishNow }
   );
   for (const u of storyUpserts) {
     batchOps.push({
@@ -1826,7 +1836,7 @@ export async function run() {
       type: "set",
       ref: doc(db, "meta", "sync"),
       data: {
-        lastSyncedAt: now,
+        lastSyncedAt: publishNow,
         storyCount: publishableStories.length,
         multiSourceCount: publishableStories.filter((s) => s.articles.length > 1).length,
         categoriesPresent: [...new Set(publishableStories.map((s) => s.category))],
@@ -1837,7 +1847,7 @@ export async function run() {
   }
 
   await commitBatchOps(db, batchOps, 30000);
-  writeCdnFeeds(publishableStories, { quarantineSummary });
+  writeCdnFeeds(publishableStories, { generatedAt: publishNow, quarantineSummary });
 
   if (process.env.GITHUB_STEP_SUMMARY) {
     try {

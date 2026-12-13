@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  BREAKING_NEWS_TTL_MS,
   validateHebrewText,
   sanitizeHebrewText,
   extractTruePublishedTimestamp,
@@ -16,6 +17,7 @@ import {
 import {
   computeStoryGravity,
   applyDiversityCap,
+  selectBalancedCuratedPool,
 } from "../../src/scripts/engine/rankingEngine.mjs";
 import {
   applyClusterCapsAndOrigin,
@@ -873,5 +875,125 @@ describe("Story Schema Contract & buildStoryObject", () => {
       /Missing permissions/
     );
     assert.equal(nonRetryAttempts, 1);
+  });
+
+  it("reserves minimum core-vertical representation in 60-story pool without displacing Top-10", () => {
+    const mk = (id, category, gravity) => ({ id, category, gravityScore: gravity });
+    // Ranks 0-9: diverse Top-10; ranks 10-59: heavy Sunday European/Israeli football wave;
+    // ranks 60-63: 4 overnight NBA clusters pushed past index 60.
+    const top10 = [
+      mk("t0", "uefa-tournaments", 900),
+      mk("t1", "israeli-football", 890),
+      mk("t2", "euroleague", 880),
+      mk("t3", "uefa-tournaments", 870),
+      mk("t4", "israeli-football", 860),
+      mk("t5", "israeli-basketball", 850),
+      mk("t6", "uefa-tournaments", 840),
+      mk("t7", "israeli-football", 830),
+      mk("t8", "euroleague", 820),
+      mk("t9", "israeli-basketball", 810),
+    ];
+    const footballWave = Array.from({ length: 50 }, (_, idx) =>
+      mk(
+        `fb-${idx}`,
+        idx % 2 === 0 ? "uefa-tournaments" : "israeli-football",
+        700 - idx
+      )
+    );
+    const nbaOverflow = [
+      mk("nba-0", "nba", 500),
+      mk("nba-1", "nba", 490),
+      mk("nba-2", "nba", 480),
+      mk("nba-3", "nba", 470),
+    ];
+
+    const ranked = [...top10, ...footballWave, ...nbaOverflow];
+    const balanced = selectBalancedCuratedPool(ranked, {
+      maxTotal: 60,
+      requiredCategories: ["uefa-tournaments", "israeli-football", "nba", "euroleague", "israeli-basketball"],
+      minPerCategory: 3,
+      protectedTopN: 10,
+    });
+
+    assert.equal(balanced.length, 60);
+    // Top-10 stays untouched verbatim
+    assert.deepEqual(
+      balanced.slice(0, 10).map((s) => s.id),
+      top10.map((s) => s.id)
+    );
+    // Promotes 3 NBA stories into the 60-story pool while protecting euroleague/israeli-basketball (< minPerCategory)
+    const nbaSelected = balanced.filter((s) => s.category === "nba").map((s) => s.id);
+    assert.deepEqual(nbaSelected, ["nba-0", "nba-1", "nba-2"]);
+    assert.equal(balanced.filter((s) => s.category === "euroleague").length, 2);
+    assert.equal(balanced.filter((s) => s.category === "israeli-basketball").length, 2);
+  });
+
+  it("enforces 24h breaking-news TTL and catches +90s live ticker drift under publishNow parity", () => {
+    const startNow = Date.UTC(2026, 11, 13, 15, 0, 0);
+    assert.equal(BREAKING_NEWS_TTL_MS, 24 * 60 * 60 * 1000);
+
+    // Outage-mode delete guard (< minFreshGuard): 16h breaking story stays, 25h breaking story deletes
+    const breaking16h = {
+      id: "cluster-brk-16h",
+      ref: "ref-16h",
+      data: {
+        schemaVersion: 14,
+        storyType: "breaking",
+        pubDateTimestamp: startNow - 16 * 3600 * 1000,
+        articles: [{ originalUrl: "https://example.com/16h" }],
+      },
+    };
+    const breaking25h = {
+      id: "cluster-brk-25h",
+      ref: "ref-25h",
+      data: {
+        schemaVersion: 14,
+        storyType: "breaking",
+        pubDateTimestamp: startNow - 25 * 3600 * 1000,
+        articles: [{ originalUrl: "https://example.com/25h" }],
+      },
+    };
+    const deletes = planFirestoreSyncDeletes([breaking16h, breaking25h], [], {
+      schemaVersion: 14,
+      now: startNow,
+      minFreshGuard: 10,
+    });
+    assert.deepEqual(deletes, ["ref-25h"]);
+
+    // Live ticker boundary: 2h 29m old at startNow -> 2h 30m 30s old at publishNow (+90s)
+    const tickerPubMs = startNow - (2 * 60 + 29) * 60 * 1000;
+    const tickerStory = {
+      id: "cluster-live-boundary",
+      headline: "דקה 75: סנדרלנד נגד נוטינגהאם פורסט 1:1",
+      summary: "מחצית שנייה צמודה במשחק הפרמייר ליג בין סנדרלנד לנוטינגהאם פורסט.",
+      category: "uefa-tournaments",
+      competitionBadge: "פרמייר ליג",
+      storyType: "breaking",
+      articleKind: "single_event",
+      subEventType: "match_coverage",
+      eventPhase: "live",
+      imageUrl: "https://example.com/sunderland.jpg",
+      pubDateTimestamp: tickerPubMs,
+      independentSourceCount: 1,
+      gravityScore: 200,
+      tldrBullets: ["המשחק צמוד בדקה ה-75 בין סנדרלנד לנוטינגהאם פורסט."],
+      articles: [
+        {
+          sourceId: "bbc",
+          sourceName: "BBC Sport",
+          headline: "Sunderland vs Nottingham Forest live",
+          excerpt: "Minute 75 score is 1-1.",
+          originalUrl: "https://bbc.co.uk/sport/football/sunderland",
+        },
+      ],
+    };
+
+    const atStart = quarantineStoriesBeforePublish([tickerStory], { now: startNow });
+    assert.equal(atStart.accepted.length, 1);
+
+    const publishNow = startNow + 90 * 1000;
+    const atPublish = quarantineStoriesBeforePublish([tickerStory], { now: publishNow });
+    assert.equal(atPublish.accepted.length, 0);
+    assert.equal(atPublish.quarantined.length, 1);
   });
 });
