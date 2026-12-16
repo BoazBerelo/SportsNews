@@ -49,17 +49,20 @@ export function cosineSimilarity(vecA, vecB) {
  * Fails gracefully by returning null entries so offline/test runs use fingerprint similarity.
  * @param {string[]} texts
  * @param {string} apiKey
+ * @param {{ breaker?: object | null }} [options]
  * @returns {Promise<(number[] | null)[]>}
  */
-export async function computeEmbeddingsWithGemini(texts, apiKey) {
+export async function computeEmbeddingsWithGemini(texts, apiKey, { breaker = null } = {}) {
   const results = new Array(texts.length).fill(null);
   if (!apiKey || !Array.isArray(texts) || texts.length === 0) return results;
 
   const CHUNK_SIZE = 50;
   for (let i = 0; i < texts.length; i += CHUNK_SIZE) {
+    if (breaker?.isOpen()) break;
     const chunk = texts.slice(i, i + CHUNK_SIZE);
+    const timeoutMs = breaker ? Math.min(12000, Math.max(1000, breaker.remainingMs())) : 12000;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 18000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents?key=${apiKey}`,
@@ -75,7 +78,13 @@ export async function computeEmbeddingsWithGemini(texts, apiKey) {
           }),
         }
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) {
+          breaker?.recordFailure({ rateLimited: res.status === 429, overloaded: true });
+          break;
+        }
+        continue;
+      }
       const payload = await res.json();
       const embeddings = payload?.embeddings || [];
       for (let j = 0; j < embeddings.length; j++) {
@@ -83,8 +92,11 @@ export async function computeEmbeddingsWithGemini(texts, apiKey) {
           results[i + j] = embeddings[j].values;
         }
       }
+      breaker?.recordSuccess();
     } catch {
       // Fall back to deterministic fingerprint comparison silently
+      breaker?.recordFailure({ rateLimited: false, overloaded: true });
+      break;
     } finally {
       clearTimeout(timer);
     }
@@ -466,13 +478,15 @@ export function mapJudgeVerdicts(verdicts, slice, articles) {
  * @param {object[]} articles
  * @param {string} apiKey
  * @param {string[]} [modelCascade=DEFAULT_GEMINI_MODELS]
+ * @param {{ breaker?: object | null }} [options]
  * @returns {Promise<{ i: number, j: number }[]>}
  */
 export async function judgeCandidatePairsWithGemini(
   pairs,
   articles,
   apiKey,
-  modelCascade = DEFAULT_GEMINI_MODELS
+  modelCascade = DEFAULT_GEMINI_MODELS,
+  { breaker = null } = {}
 ) {
   if (!Array.isArray(pairs) || pairs.length === 0) return [];
 
@@ -501,10 +515,11 @@ export async function judgeCandidatePairsWithGemini(
 
   const CHUNK_SIZE = 20;
   let quotaExhausted = false;
+  let consecutiveOverloads = 0;
 
   for (let start = 0; start < shortlisted.length; start += CHUNK_SIZE) {
     const slice = shortlisted.slice(start, start + CHUNK_SIZE);
-    if (quotaExhausted) {
+    if (quotaExhausted || breaker?.isOpen()) {
       acceptedAll.push(
         ...slice.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]))
       );
@@ -513,6 +528,12 @@ export async function judgeCandidatePairsWithGemini(
     if (start > 0) {
       // WHY: 1.2s pacing between 20-pair Judge chunks avoids RPM bursts on free/tier-1 quotas.
       await new Promise((r) => setTimeout(r, 1200));
+      if (breaker?.isOpen()) {
+        acceptedAll.push(
+          ...slice.filter((p) => judgePairDeterministic(articles[p.i], articles[p.j]))
+        );
+        continue;
+      }
     }
 
     const promptPairs = slice.map((p) => ({
@@ -563,13 +584,21 @@ Pairs: ${JSON.stringify(promptPairs)}`;
       prompt,
       apiKey,
       modelCascade,
-      timeoutMs: 22000,
+      timeoutMs: 15000,
       temperature: 0.05,
       label: "Judge",
+      breaker,
     });
 
-    if (res.rateLimited) {
-      // WHY: Circuit-break remaining Judge chunks on HTTP 429 and finish deterministically without hammering API.
+    if (res.ok) {
+      consecutiveOverloads = 0;
+    } else if (!breaker && res.overloaded) {
+      consecutiveOverloads += 1;
+    }
+
+    if (res.rateLimited || res.circuitOpen || (!breaker && consecutiveOverloads >= 2)) {
+      // WHY: Circuit-break remaining Judge chunks on HTTP 429 or consecutive 503/timeout overloads
+      // and finish deterministically without hammering the API or hitting the 220s watchdog.
       quotaExhausted = true;
     }
 

@@ -53,7 +53,11 @@ import {
   extractNormalizedContentTokens,
   hasBasketballScoreline,
 } from "./engine/extractEvent.mjs";
-import { DEFAULT_GEMINI_MODELS, SYNTHESIS_GEMINI_MODELS } from "./engine/geminiClient.mjs";
+import {
+  DEFAULT_GEMINI_MODELS,
+  SYNTHESIS_GEMINI_MODELS,
+  createGeminiCircuitBreaker,
+} from "./engine/geminiClient.mjs";
 import {
   computeEmbeddingsWithGemini,
   findCandidatePairs,
@@ -1172,6 +1176,56 @@ export function planFirestoreSyncDeletes(
 }
 
 /**
+ * Detect whether a cached Firestore `prev.headline` belongs to an obsolete `live` or `pre_match`
+ * phase while the current cluster has already progressed to `final_result`.
+ * WHY: Prevents circuit-breaker `prev` reuse from overwriting a fresh final-score headline with
+ * `"חי:"` / `"לקראת:"`, which triggers `STALE_HEAD_OVER_FINAL` quarantine in Invariant #7.
+ * @param {object} st
+ * @param {object} prev
+ * @returns {boolean}
+ */
+export function isPrevHeadlineStaleForStory(st, prev) {
+  if (!st || !prev) return false;
+  const storyHasFinal =
+    st.eventPhase === "final_result" ||
+    (st.articles || []).some((a) => (a.eventPhase || detectEventPhase(a)) === "final_result");
+  if (!storyHasFinal) return false;
+
+  const prevHeadPhase = detectEventPhase({ headline: prev.headline || "", excerpt: "" });
+  return Boolean(
+    prev.eventPhase === "live" ||
+      prev.eventPhase === "pre_match" ||
+      prevHeadPhase === "live" ||
+      prevHeadPhase === "pre_match" ||
+      /^(?:חי\b|דקה \d+)|באה לטיול|לקראת/.test(prev.headline || "")
+  );
+}
+
+/**
+ * Restore grounded cached Firestore synthesis fields when AI synthesis was skipped or
+ * failed mid-run, preserving valid final-result headlines, >= 25-char summaries, and TL;DR bullets.
+ * @param {object} st
+ * @param {{ headline?: string, summary?: string, tldrBullets?: string[], stalePhasePrev?: boolean } | undefined} backup
+ */
+export function restoreSynthesisBackupIfNeeded(st, backup) {
+  if (!st || !backup) return;
+  const needsHeadline = !/[\u0590-\u05ff]/.test(st.headline || "");
+  const summaryStr = String(st.summary || "").trim();
+  const needsSummary = !/[\u0590-\u05ff]/.test(summaryStr) || summaryStr.length < 25;
+  const needsBullets = !Array.isArray(st.tldrBullets) || st.tldrBullets.length === 0;
+
+  if (needsHeadline && backup.headline && !backup.stalePhasePrev) {
+    st.headline = backup.headline;
+  }
+  if (needsSummary && backup.summary) {
+    st.summary = backup.summary;
+  }
+  if (needsBullets && Array.isArray(backup.tldrBullets) && backup.tldrBullets.length > 0) {
+    st.tldrBullets = backup.tldrBullets;
+  }
+}
+
+/**
  * Execute the full Phase 0 incremental ingestion, clustering, synthesis, and persistence run.
  */
 export async function run() {
@@ -1182,6 +1236,9 @@ export async function run() {
   watchdog.unref();
 
   const now = Date.now();
+  // WHY: Shared run-wide AI budget (135s) + 2-overload circuit breaker leave ~85s before the 220s
+  // watchdog so transient `:00` Gemini 503 storms finish cleanly via pending_ai + deterministic fallback.
+  const aiBreaker = createGeminiCircuitBreaker({ budgetMs: 135000, maxConsecutiveOverloads: 2 });
   console.log("=== SportPulse Phase 0 Incremental Engine (Extract -> Embed -> Judge) ===");
   if (!GEMINI_API_KEY) {
     console.warn(
@@ -1520,7 +1577,8 @@ export async function run() {
   const { extractedById, pendingIds } = await extractArticleEventsWithGemini(
     freshOrPendingArticles,
     GEMINI_API_KEY,
-    GEMINI_MODEL_CASCADE
+    GEMINI_MODEL_CASCADE,
+    { breaker: aiBreaker }
   );
 
   for (const art of freshOrPendingArticles) {
@@ -1641,7 +1699,9 @@ export async function run() {
 
   // 5. Two-Stage Vector Search (`Embed`) + Pairwise Verification (`Judge`)
   const fingerprints = validArticles.map((a) => a.eventFingerprintEn || a.headline);
-  const embeddings = await computeEmbeddingsWithGemini(fingerprints, GEMINI_API_KEY);
+  const embeddings = await computeEmbeddingsWithGemini(fingerprints, GEMINI_API_KEY, {
+    breaker: aiBreaker,
+  });
   for (let i = 0; i < validArticles.length; i++) {
     if (embeddings[i]) validArticles[i].embedding = embeddings[i];
   }
@@ -1651,7 +1711,8 @@ export async function run() {
     candidatePairs,
     validArticles,
     GEMINI_API_KEY,
-    GEMINI_MODEL_CASCADE
+    GEMINI_MODEL_CASCADE,
+    { breaker: aiBreaker }
   );
 
   for (const p of verifiedPairs) {
@@ -1695,6 +1756,7 @@ export async function run() {
 
   // 7. Grounded Hebrew Synthesis & Self-Healing Script Validator (gated by lifecycle & milestone changes)
   const storiesToSynthesize = [];
+  const prevSynthBackup = new Map();
   for (const st of curatedStories) {
     const prev = existingStoriesById.get(st.id);
     const hasPrevSynth =
@@ -1723,23 +1785,44 @@ export async function run() {
             /^(?:חי\b|דקה \d+)|באה לטיול|לקראת/.test(prev.headline || "")))
     );
 
-    if (hasPrevSynth && !shouldRefreshSynthesis(prevCount, nextCount, statusChanged)) {
+    const stalePhasePrev = isPrevHeadlineStaleForStory(st, prev);
+
+    if (hasPrevSynth && (!shouldRefreshSynthesis(prevCount, nextCount, statusChanged) || (aiBreaker.isOpen() && !stalePhasePrev))) {
       st.headline = prev.headline || st.headline;
       st.summary = prev.summary;
       st.tldrBullets = prev.tldrBullets;
     } else {
+      if (hasPrevSynth) {
+        prevSynthBackup.set(st.id, {
+          headline: stalePhasePrev ? "" : prev.headline || st.headline,
+          summary: prev.summary,
+          tldrBullets: prev.tldrBullets,
+          stalePhasePrev,
+        });
+      }
       storiesToSynthesize.push(st);
     }
   }
 
   let repairedCount = 0;
   if (storiesToSynthesize.length > 0) {
+    // WHY: Prioritize untranslated non-Hebrew stories ahead of nice-to-have refreshes so any
+    // remaining AI time budget translates English-only stories first.
+    storiesToSynthesize.sort((a, b) => {
+      const aNeedsHe = /[\u0590-\u05ff]/.test(a.headline || "") ? 1 : 0;
+      const bNeedsHe = /[\u0590-\u05ff]/.test(b.headline || "") ? 1 : 0;
+      return aNeedsHe - bNeedsHe;
+    });
     const synthResult = await synthesizeClustersWithGemini(
       storiesToSynthesize,
       GEMINI_API_KEY,
-      SYNTHESIS_GEMINI_MODELS
+      SYNTHESIS_GEMINI_MODELS,
+      { breaker: aiBreaker }
     );
     repairedCount = synthResult.repairedCount;
+    for (const st of storiesToSynthesize) {
+      restoreSynthesisBackupIfNeeded(st, prevSynthBackup.get(st.id));
+    }
   }
   const finalStories = curatedStories;
 
@@ -1849,11 +1932,23 @@ export async function run() {
   await commitBatchOps(db, batchOps, 30000);
   writeCdnFeeds(publishableStories, { generatedAt: publishNow, quarantineSummary });
 
+  const breakerState = aiBreaker.getState();
+  if (breakerState.open) {
+    console.warn(
+      `AI Fallback Mode: Gemini circuit breaker opened (${breakerState.reason}, remaining=${breakerState.remainingMs}ms).`
+    );
+  }
+
   if (process.env.GITHUB_STEP_SUMMARY) {
     try {
       const summaryLines = [
         `### SportPulse Feed Sync Report`,
         `- **Published:** ${publishableStories.length} stories | **Quarantined:** ${quarantined.length} (${(quarantineHealth.ratio * 100).toFixed(1)}%) | **Gate Health:** ${quarantineHealth.healthy ? "HEALTHY" : `ALERT (${quarantineHealth.reason})`}`,
+        ...(breakerState.open
+          ? [
+              `- **AI Circuit Breaker:** Triggered (\`${breakerState.reason}\`, \`${breakerState.remainingMs}ms\` AI budget remaining) — finished cleanly via \`pending_ai\` & deterministic fallback.`,
+            ]
+          : []),
         ...(quarantined.length > 0
           ? [
               "",

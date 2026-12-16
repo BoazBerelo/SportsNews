@@ -162,12 +162,14 @@ function buildContextGlossaryForTargets(targets) {
  * @param {object[]} stories
  * @param {string} apiKey
  * @param {string[]} [modelCascade=SYNTHESIS_GEMINI_MODELS]
+ * @param {{ breaker?: object | null }} [options]
  * @returns {Promise<{ stories: object[], repairedCount: number }>}
  */
 export async function synthesizeClustersWithGemini(
   stories,
   apiKey,
-  modelCascade = SYNTHESIS_GEMINI_MODELS
+  modelCascade = SYNTHESIS_GEMINI_MODELS,
+  { breaker = null } = {}
 ) {
   if (!apiKey || !Array.isArray(stories) || stories.length === 0) {
     return { stories, repairedCount: 0 };
@@ -175,11 +177,13 @@ export async function synthesizeClustersWithGemini(
 
   let repairedCount = 0;
   let quotaExhausted = false;
+  let consecutiveOverloads = 0;
   // WHY: 6-story batches paired with Flash synthesis + immutable IDs prevent hallucination & index drift.
   const BATCH_SIZE = 6;
 
   for (let start = 0; start < stories.length; start += BATCH_SIZE) {
-    if (start > 0 && !quotaExhausted) {
+    const breakerOpen = Boolean(quotaExhausted || breaker?.isOpen());
+    if (start > 0 && !breakerOpen) {
       await new Promise((r) => setTimeout(r, 600));
     }
 
@@ -227,20 +231,29 @@ ${glossaryClause}
 Return ONLY valid JSON: { "clusters": [ ... ] }
 Stories: ${JSON.stringify(targets)}`;
 
-    const res = quotaExhausted
-      ? { ok: false, data: null, model: null, rateLimited: true }
+    const shouldSkipBatchCall = Boolean(quotaExhausted || breaker?.isOpen());
+    const res = shouldSkipBatchCall
+      ? { ok: false, data: null, model: null, rateLimited: quotaExhausted, overloaded: true, circuitOpen: true }
       : await callGeminiJson({
           prompt,
           apiKey,
           modelCascade,
-          timeoutMs: 25000,
+          timeoutMs: 18000,
           temperature: 0.1,
           label: "Synthesize",
+          breaker,
         });
-    if (res.rateLimited) {
-      // WHY: Circuit-break redundant retry calls on HTTP 429 exhaustion instead of hammering free-tier RPM.
+    if (res.ok) {
+      consecutiveOverloads = 0;
+    } else if (!breaker && res.overloaded) {
+      consecutiveOverloads += 1;
+    }
+    if (res.rateLimited || res.circuitOpen || (!breaker && consecutiveOverloads >= 2)) {
+      // WHY: Circuit-break redundant retry calls on HTTP 429 or consecutive 503/timeout exhaustion
+      // instead of hammering the API and exceeding the 220s watchdog.
       quotaExhausted = true;
     }
+    const batchUnavailable = !res.ok && Boolean(res.rateLimited || res.overloaded || res.circuitOpen);
 
     const brokenScriptFields = [];
     const ungroundedStoryIds = new Set();
@@ -315,7 +328,7 @@ Stories: ${JSON.stringify(targets)}`;
       }
     }
 
-    if (brokenScriptFields.length > 0) {
+    if (brokenScriptFields.length > 0 && !quotaExhausted && !breaker?.isOpen()) {
       const repairRes = await callGeminiJson({
         prompt: `Fix any non-Hebrew characters glued inside Hebrew words in these items. Copy "id" verbatim. Return JSON: { "fixes": [ { "id": "<id>", "field": "headline", "fixed": "..." } ] }\nItems: ${JSON.stringify(brokenScriptFields)}`,
         apiKey,
@@ -323,7 +336,11 @@ Stories: ${JSON.stringify(targets)}`;
         timeoutMs: 12000,
         temperature: 0.1,
         label: "RepairHebrew",
+        breaker,
       });
+      if (repairRes.rateLimited || repairRes.circuitOpen) {
+        quotaExhausted = true;
+      }
       const fixes = Array.isArray(repairRes.data?.fixes) ? repairRes.data.fixes : [];
       for (const fix of fixes) {
         const st = fix?.id ? batchById.get(String(fix.id).trim()) : undefined;
@@ -343,8 +360,18 @@ Stories: ${JSON.stringify(targets)}`;
         !/[\u0590-\u05ff]/.test(story.summary || "");
       if (!needsRetry) continue;
 
-      let retryRes = { ok: false, data: null, model: null, rateLimited: quotaExhausted };
-      if (!quotaExhausted) {
+      let retryRes = {
+        ok: false,
+        data: null,
+        model: null,
+        rateLimited: quotaExhausted,
+        overloaded: batchUnavailable,
+        circuitOpen: Boolean(breaker?.isOpen()),
+      };
+      // WHY: When the batch itself failed due to 503/timeout/429/open breaker, skip per-story
+      // GroundedRetry cascades (which would otherwise multiply 1 failed batch into 6x calls)
+      // and go straight to the deterministic Hebrew safety net below.
+      if (!quotaExhausted && !batchUnavailable && !breaker?.isOpen()) {
         retryRes = await callGeminiJson({
           prompt: `Write strictly factual Hebrew headlineHe, summaryHe (1-2 sentences), and 3 tldrBullets using ONLY clubs, opponents, and numbers explicitly present in these sources. CRITICAL: headlineHe and summaryHe MUST be written in Hebrew script (never copy an English headline). NEVER guess or insert any unmentioned club name or score. Return ONLY JSON: { "headlineHe": "...", "summaryHe": "...", "tldrBullets": ["..."] }\nSources: ${JSON.stringify(
             (story.articles || []).slice(0, 4).map((a) => ({
@@ -354,11 +381,17 @@ Stories: ${JSON.stringify(targets)}`;
           )}`,
           apiKey,
           modelCascade,
-          timeoutMs: 15000,
+          timeoutMs: 12000,
           temperature: 0.05,
           label: "GroundedRetry",
+          breaker,
         });
-        if (retryRes.rateLimited) {
+        if (retryRes.ok) {
+          consecutiveOverloads = 0;
+        } else if (!breaker && retryRes.overloaded) {
+          consecutiveOverloads += 1;
+        }
+        if (retryRes.rateLimited || retryRes.circuitOpen || (!breaker && consecutiveOverloads >= 2)) {
           quotaExhausted = true;
         }
       }

@@ -11,9 +11,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { callGeminiJson } from "../../src/scripts/engine/geminiClient.mjs";
+import {
+  callGeminiJson,
+  createGeminiCircuitBreaker,
+} from "../../src/scripts/engine/geminiClient.mjs";
 import { extractArticleEventsWithGemini } from "../../src/scripts/engine/extractEvent.mjs";
-import { judgeCandidatePairsWithGemini } from "../../src/scripts/engine/clusterEngine.mjs";
+import {
+  computeEmbeddingsWithGemini,
+  judgeCandidatePairsWithGemini,
+} from "../../src/scripts/engine/clusterEngine.mjs";
+import {
+  isPrevHeadlineStaleForStory,
+  restoreSynthesisBackupIfNeeded,
+} from "../../src/scripts/fetchAndCluster.mjs";
 import {
   synthesizeClustersWithGemini,
   verifyGroundedHebrewOutput,
@@ -303,5 +313,251 @@ describe("Chaos & Fault-Injection Resilience Suite", () => {
       assert.equal(judgeCalls, 2); // Only chunk 1 runs (2 attempts), chunk 2 falls back deterministically
       assert.ok(Array.isArray(accepted));
     });
+  });
+
+  it("createGeminiCircuitBreaker trips on 2 consecutive 503 overloads, resets on success, and enforces wall-clock budget", async () => {
+    let fakeNow = 1000;
+    const breaker = createGeminiCircuitBreaker({
+      budgetMs: 10000,
+      maxConsecutiveOverloads: 2,
+      minRemainingMs: 2000,
+      nowFn: () => fakeNow,
+    });
+
+    assert.equal(breaker.isOpen(), false);
+    breaker.recordFailure({ overloaded: true });
+    assert.equal(breaker.isOpen(), false);
+    assert.equal(breaker.getState().consecutiveOverloads, 1);
+
+    // A successful call resets consecutive overload counter
+    breaker.recordSuccess();
+    assert.equal(breaker.getState().consecutiveOverloads, 0);
+
+    // Two consecutive 503 overloads trip the circuit
+    breaker.recordFailure({ overloaded: true });
+    assert.equal(breaker.isOpen(), false);
+    breaker.recordFailure({ overloaded: true });
+    assert.equal(breaker.isOpen(), true);
+    assert.equal(breaker.getState().reason, "consecutive_overload");
+
+    // Budget-exceeded check with zero HTTP calls once open
+    let budgetNow = 5000;
+    const budgetBreaker = createGeminiCircuitBreaker({
+      budgetMs: 10000,
+      minRemainingMs: 3500,
+      nowFn: () => budgetNow,
+    });
+    assert.equal(budgetBreaker.isOpen(), false);
+    budgetNow = 12000; // only 3000ms left < 3500ms minRemainingMs
+    let httpCalls = 0;
+    await withMockedFetch(async () => {
+      httpCalls++;
+      return makeGeminiResponse({ ok: true }, 200);
+    }, async () => {
+      const res = await callGeminiJson({
+        prompt: "budget expired",
+        apiKey: "fake-key",
+        modelCascade: ["mock-a"],
+        breaker: budgetBreaker,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.circuitOpen, true);
+      assert.equal(budgetBreaker.getState().reason, "budget_exceeded");
+      assert.equal(httpCalls, 0);
+    });
+
+    // Immediate trip on HTTP 429
+    const rateBreaker = createGeminiCircuitBreaker();
+    rateBreaker.recordFailure({ rateLimited: true, overloaded: true });
+    assert.equal(rateBreaker.isOpen(), true);
+    assert.equal(rateBreaker.getState().reason, "rate_limited");
+  });
+
+  it("callGeminiJson fast-advances past AbortError timeouts after 1 attempt per stalled model", async () => {
+    const calledModels = [];
+    await withMockedFetch(async (url) => {
+      if (url.includes("stalled-model")) {
+        calledModels.push("stalled-model");
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      calledModels.push("healthy-fallback");
+      return makeGeminiResponse({ recovered: true }, 200);
+    }, async () => {
+      const res = await callGeminiJson({
+        prompt: "timeout fast advance",
+        apiKey: "fake-key",
+        modelCascade: ["stalled-model", "healthy-fallback"],
+        timeoutMs: 1500,
+        label: "TimeoutFastAdvance",
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.model, "healthy-fallback");
+      assert.deepEqual(calledModels, ["stalled-model", "healthy-fallback"]);
+    });
+  });
+
+  it("shares a run-wide breaker across Extract -> Embed -> Judge -> Synthesize on 503 storms with zero cascading calls", async () => {
+    const sharedBreaker = createGeminiCircuitBreaker({
+      budgetMs: 60000,
+      maxConsecutiveOverloads: 2,
+    });
+    let totalCalls = 0;
+
+    await withMockedFetch(async () => {
+      totalCalls++;
+      return makeGeminiResponse({ error: "Service Unavailable" }, 503);
+    }, async () => {
+      // Stage 1: Extract fails with 503 across single-model cascade (2 attempts) -> overload #1
+      const extractArts = [
+        {
+          id: "art-503-1",
+          sourceLang: "en",
+          feedHint: "nba",
+          headline: "Avdija scores 24 as Blazers beat Spurs",
+          excerpt: "Portland won in the NBA.",
+        },
+      ];
+      const extRes = await extractArticleEventsWithGemini(
+        extractArts,
+        "fake-key",
+        ["mock-503"],
+        { breaker: sharedBreaker }
+      );
+      assert.equal(extRes.pendingIds.has("art-503-1"), true);
+      assert.equal(sharedBreaker.isOpen(), false);
+      assert.equal(totalCalls, 2);
+
+      // Stage 2: Judge chunk 1 fails with 503 (2 attempts) -> overload #2 trips breaker!
+      // Judge chunk 2 must make 0 HTTP calls and fall back deterministically.
+      const judgeArts = Array.from({ length: 26 }, (_, i) => ({
+        id: `s503-${i}`,
+        sourceId: `src-${i}`,
+        category: "nba",
+        articleKind: "single_event",
+        eventPhase: "final_result",
+        subEventType: "match_coverage",
+        entityKeys: ["basketball:men:portland_trail_blazers"],
+        people: [],
+        headline: i === 0 ? "אבדיה קלע 24 בניצחון פורטלנד" : `פורטלנד ניצחה את ספרס דיווח ${String.fromCharCode(65 + i)}`,
+        eventFingerprintEn: `deni avdija blazers beat spurs report ${i}`,
+      }));
+      const pairs = Array.from({ length: 25 }, (_, i) => ({ i: 0, j: i + 1, similarity: 0.9 }));
+      const accepted = await judgeCandidatePairsWithGemini(
+        pairs,
+        judgeArts,
+        "fake-key",
+        ["mock-503"],
+        { breaker: sharedBreaker }
+      );
+      assert.ok(Array.isArray(accepted));
+      assert.equal(sharedBreaker.isOpen(), true);
+      assert.equal(sharedBreaker.getState().reason, "consecutive_overload");
+      assert.equal(totalCalls, 4);
+
+      // Stage 3 & 4: Embeddings + Synthesis see open breaker and make 0 additional HTTP calls
+      const embeds = await computeEmbeddingsWithGemini(["text a", "text b"], "fake-key", {
+        breaker: sharedBreaker,
+      });
+      assert.deepEqual(embeds, [null, null]);
+
+      const synthStories = [
+        {
+          id: "cluster-503-shared",
+          headline: "פורטלנד ניצחה את סן אנטוניו",
+          summary: "English summary awaiting translation.",
+          categoryLabel: "NBA",
+          entityKeys: ["basketball:men:portland_trail_blazers"],
+          tldrBullets: [],
+          articles: [{ sourceId: "bbc", sourceName: "BBC", headline: "Blazers beat Spurs", excerpt: "Win." }],
+        },
+      ];
+      const synthRes = await synthesizeClustersWithGemini(
+        synthStories,
+        "fake-key",
+        ["mock-503"],
+        { breaker: sharedBreaker }
+      );
+      assert.equal(totalCalls, 4);
+      assert.match(synthRes.stories[0].summary, /[\u0590-\u05ff]/);
+    });
+  });
+
+  it("does not cascade per-story GroundedRetry calls when Synthesize batch hits HTTP 503", async () => {
+    let synthBatchCalls = 0;
+    await withMockedFetch(async (_url, init) => {
+      synthBatchCalls++;
+      const bodyStr = String(init?.body || "");
+      assert.equal(bodyStr.includes("Chief Hebrew Sports Editor"), true);
+      return makeGeminiResponse({ error: "503 overloaded" }, 503);
+    }, async () => {
+      const stories = [1, 2, 3, 4].map((i) => ({
+        id: `cluster-503-batch-${i}`,
+        headline: `כותרת זמנית ${i}`,
+        summary: "English summary awaiting translation.",
+        categoryLabel: "NBA",
+        entityKeys: ["basketball:men:portland_trail_blazers"],
+        tldrBullets: [],
+        articles: [{ sourceId: "bbc", sourceName: "BBC", headline: `Game ${i}`, excerpt: "Recap." }],
+      }));
+      const result = await synthesizeClustersWithGemini(stories, "fake-key", ["mock-503"]);
+      // Only the 2 attempts of the single batch call ran — zero per-story GroundedRetry cascades!
+      assert.equal(synthBatchCalls, 2);
+      for (const s of result.stories) {
+        assert.match(s.summary, /[\u0590-\u05ff]/);
+      }
+    });
+  });
+
+  it("guards stale live/pre_match prev headlines on final_result stories and restores missing tldrBullets/short summaries on synthesis failure", () => {
+    const finalStory = {
+      id: "cluster-phase-upgrade",
+      eventPhase: "final_result",
+      headline: "מכבי תל אביב ניצחה 1:3 את הפועל",
+      summary: "מכבי ת\"א ניצחה 1:3",
+      tldrBullets: [],
+      articles: [{ eventPhase: "final_result", headline: "מכבי תל אביב ניצחה 1:3 את הפועל" }],
+    };
+    const stalePrev = {
+      eventPhase: "live",
+      headline: "חי: דקה 45 - מכבי תל אביב מול הפועל",
+      summary: "מכבי תל אביב מוליכה במשחק המרכזי של המחזור בליגת העל.",
+      tldrBullets: ["המחצית הראשונה הסתיימה", "שני שערים במחצית"],
+    };
+
+    assert.equal(isPrevHeadlineStaleForStory(finalStory, stalePrev), true);
+    restoreSynthesisBackupIfNeeded(finalStory, {
+      headline: "",
+      summary: stalePrev.summary,
+      tldrBullets: stalePrev.tldrBullets,
+      stalePhasePrev: true,
+    });
+    // Preserves fresh final_result headline while restoring >=25-char summary & tldrBullets
+    assert.equal(finalStory.headline, "מכבי תל אביב ניצחה 1:3 את הפועל");
+    assert.equal(finalStory.summary, stalePrev.summary);
+    assert.deepEqual(finalStory.tldrBullets, stalePrev.tldrBullets);
+
+    // Hebrew-headline story whose 1->2 refresh failed restores missing tldrBullets even when summary has Hebrew
+    const heRefreshStory = {
+      id: "cluster-he-refresh-fail",
+      eventPhase: "final_result",
+      headline: "פורטלנד ניצחה את סן אנטוניו 110:118",
+      summary: "אבדיה קלע 24 נקודות בניצחון ביתי מרשים של פורטלנד.",
+      tldrBullets: [],
+      articles: [{ eventPhase: "final_result" }],
+    };
+    assert.equal(isPrevHeadlineStaleForStory(heRefreshStory, { headline: "פורטלנד גברה על הספרס", eventPhase: "final_result" }), false);
+    restoreSynthesisBackupIfNeeded(heRefreshStory, {
+      headline: "פורטלנד גברה על הספרס",
+      summary: "סיכום קודם בעברית מלאה של המשחק.",
+      tldrBullets: ["אבדיה הצטיין עם 24 נקודות", "פורטלנד עלתה למאזן חיובי"],
+      stalePhasePrev: false,
+    });
+    assert.deepEqual(heRefreshStory.tldrBullets, [
+      "אבדיה הצטיין עם 24 נקודות",
+      "פורטלנד עלתה למאזן חיובי",
+    ]);
+    assert.equal(heRefreshStory.summary, "אבדיה קלע 24 נקודות בניצחון ביתי מרשים של פורטלנד.");
   });
 });

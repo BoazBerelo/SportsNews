@@ -2,6 +2,13 @@
 
 All notable changes to SportPulse are documented in this file.
 
+## [0.7.3] - 2026-12-16 (`fix/gemini-503-circuit-breaker-budget`)
+
+### Fixed
+- **Run-Wide Gemini 503/Timeout Circuit Breaker & AI Time Budget (`src/scripts/engine/geminiClient.mjs`, `src/scripts/fetchAndCluster.mjs`)**: Added `createGeminiCircuitBreaker()` with a `135s` AI wall-clock budget (preserving an `85s` safety margin before the `220s` pipeline watchdog), automatic tripping after `2` consecutive full-cascade `503`/timeout overloads or any `429`, `budget_exceeded` short-circuiting (`< 3.5s` remaining), and `AbortError` timeout fast-advance across fallback models—eliminating `:00` global Gemini overload failures (`49802440681`, `49748922153`, `49557406934`, `49545799560`, `49303492474`).
+- **Cross-Stage Breaker & No-Cascade Retry Guards (`src/scripts/engine/extractEvent.mjs`, `src/scripts/engine/clusterEngine.mjs`, `src/scripts/engine/synthesizeHebrew.mjs`, `src/scripts/fetchAndCluster.mjs`)**: Wired the shared `aiBreaker` across `Extract` (`15s` timeout), `computeEmbeddingsWithGemini` (`12s` timeout), `Judge` (`15s` timeout), and `Synthesize` (`18s` timeout); prevented `503`/timeout batch failures from multiplying into 6x per-story `GroundedRetry` calls; prioritized untranslated non-Hebrew stories first; and preserved grounded `prev` Firestore synthesis backups if AI is unavailable mid-refresh.
+- **Chaos Tests & External Cron Guidance (`tests/engine/chaos.test.mjs`, `docs/ENGINE_ARCHITECTURE.md`, `docs/EXTERNAL_CRON_SETUP.md`)**: Added chaos tests for `createGeminiCircuitBreaker`, timeout fast-advance, cross-stage 503 short-circuiting, and non-cascading `Synthesize` 503 fallbacks; updated external 15-minute cron schedule guidance to off-peak `3,18,33,48 * * * *` to dodge top-of-hour `:00` Gemini API spikes.
+
 ## [0.7.2] - 2026-12-13 (`fix/publish-clock-parity-and-vertical-balance`)
 
 ### Fixed

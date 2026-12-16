@@ -22,7 +22,7 @@ GitHub Actions native `schedule:` crons on free repositories are best-effort and
    ```text
    https://api.github.com/repos/BoazBerelo/SportsNews/actions/workflows/refresh-cron.yml/dispatches
    ```
-4. **Execution schedule:** Every `15` minutes (`*/15 * * * *`).
+4. **Execution schedule:** Custom cron `3,18,33,48 * * * *` (every 15 minutes at off-peak minutes `:03/:18/:33/:48` — **avoid `:00`**, when global cron traffic causes transient Gemini HTTP `503` spikes).
 5. Under **Advanced** tab:
    - **Request method:** `POST`
    - **Headers:**
@@ -41,7 +41,7 @@ GitHub Actions native `schedule:` crons on free repositories are best-effort and
 
 ## Option B: Cloudflare Worker Cron Trigger (Optional Serverless Alternative)
 
-Deploy a tiny Worker with `triggers = { crons = ["*/15 * * * *"] }` and secret `GITHUB_PAT`:
+Deploy a tiny Worker with `triggers = { crons = ["3,18,33,48 * * * *"] }` (off-peak minutes to avoid `:00` global API bursts) and secret `GITHUB_PAT`:
 
 ```js
 export default {
