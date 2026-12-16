@@ -901,12 +901,14 @@ export function mapExtractionBatchItems(items, batch) {
  * @param {object[]} articles
  * @param {string} apiKey
  * @param {string[]} [modelCascade=DEFAULT_GEMINI_MODELS]
+ * @param {{ breaker?: object | null }} [options]
  * @returns {Promise<{ extractedById: Map<string, object>, pendingIds: Set<string> }>}
  */
 export async function extractArticleEventsWithGemini(
   articles,
   apiKey,
-  modelCascade = DEFAULT_GEMINI_MODELS
+  modelCascade = DEFAULT_GEMINI_MODELS,
+  { breaker = null } = {}
 ) {
   const extractedById = new Map();
   const pendingIds = new Set();
@@ -924,8 +926,9 @@ export async function extractArticleEventsWithGemini(
 
   const BATCH_SIZE = 16;
   let quotaExhausted = false;
+  let consecutiveOverloads = 0;
   for (let start = 0; start < articles.length; start += BATCH_SIZE) {
-    if (quotaExhausted) {
+    if (quotaExhausted || breaker?.isOpen()) {
       for (const art of articles.slice(start, start + BATCH_SIZE)) {
         if (art?.id) pendingIds.add(art.id);
       }
@@ -934,6 +937,12 @@ export async function extractArticleEventsWithGemini(
     if (start > 0) {
       // WHY: 1.2s pacing between 16-article batches halves request volume and smooths free-tier RPM spikes.
       await new Promise((r) => setTimeout(r, 1200));
+      if (breaker?.isOpen()) {
+        for (const art of articles.slice(start, start + BATCH_SIZE)) {
+          if (art?.id) pendingIds.add(art.id);
+        }
+        continue;
+      }
     }
 
     const batch = articles.slice(start, start + BATCH_SIZE);
@@ -975,13 +984,21 @@ Articles: ${JSON.stringify(payloadItems)}`;
       prompt,
       apiKey,
       modelCascade,
-      timeoutMs: 22000,
+      timeoutMs: 15000,
       temperature: 0.1,
       label: "Extract",
+      breaker,
     });
 
-    if (res.rateLimited) {
-      // WHY: Circuit-break remaining batches on HTTP 429 quota exhaustion so Extract stops hammering API.
+    if (res.ok) {
+      consecutiveOverloads = 0;
+    } else if (!breaker && res.overloaded) {
+      consecutiveOverloads += 1;
+    }
+
+    if (res.rateLimited || res.circuitOpen || (!breaker && consecutiveOverloads >= 2)) {
+      // WHY: Circuit-break remaining batches on HTTP 429 or consecutive 503/timeout overloads
+      // so Extract queues remaining items as pending_ai instead of burning the 220s watchdog.
       quotaExhausted = true;
     }
 
